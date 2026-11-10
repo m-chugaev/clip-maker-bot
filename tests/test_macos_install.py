@@ -144,3 +144,18 @@ clipmaker_link_ffmpeg "{root}"
     )
     assert quiet.returncode == 0, quiet.stderr
     assert not (missing / ".venv" / "bin" / "ffmpeg").exists()
+
+
+def test_face_model_keeps_existing_file(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    dest = root / "assets" / "models" / "face_detection_yunet_2023mar.onnx"
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"already")
+    script = f"""
+set -euo pipefail
+source "{LIB}"
+clipmaker_face_model "{root}"
+"""
+    completed = subprocess.run(["bash", "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert dest.read_bytes() == b"already"

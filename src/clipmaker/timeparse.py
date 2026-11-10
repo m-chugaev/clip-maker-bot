@@ -143,14 +143,27 @@ def parse_crop_spec(text: str) -> tuple[int, int, int, int]:
         y1 = int(ranged.group("y1"))
         y2 = int(ranged.group("y2"))
         x, y = min(x1, x2), min(y1, y2)
-        return x, y, abs(x2 - x1), abs(y2 - y1)
+        return _crop_tuple(x, y, abs(x2 - x1), abs(y2 - y1))
     named = CROP_NAMED_RE.search(raw)
     if named:
-        return int(named.group("x")), int(named.group("y")), int(named.group("w")), int(named.group("h"))
-    numbers = [int(item) for item in re.findall(r"\d+", raw)]
+        return _crop_tuple(int(named.group("x")), int(named.group("y")), int(named.group("w")), int(named.group("h")))
+    numbers = _crop_numbers(raw)
     if len(numbers) < 4:
         raise ValueError("crop")
-    return numbers[0], numbers[1], numbers[2], numbers[3]
+    return _crop_tuple(numbers[0], numbers[1], numbers[2], numbers[3])
+
+
+def _crop_tuple(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+    if w <= 0 or h <= 0:
+        raise ValueError("crop")
+    return x, y, w, h
+
+
+def _crop_numbers(raw: str) -> list[int]:
+    text = raw.replace("×", " ").replace("✕", " ").replace("＊", " ")
+    text = text.replace(",", " ").replace(";", " ").replace("|", " ")
+    text = re.sub(r"(?<=\d)\s*[xXхХ]\s*(?=\d)", " ", text)
+    return [int(item) for item in re.findall(r"\d+", text)]
 
 
 def split_crop_args(args: str) -> tuple[str | None, str]:

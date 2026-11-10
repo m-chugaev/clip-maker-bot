@@ -3,10 +3,14 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from clipmaker.errors import ClipError
+from clipmaker.progress import parse_ytdlp_percent
 from clipmaker.timeparse import format_ts
 
 logger = logging.getLogger(__name__)
@@ -14,6 +18,7 @@ logger = logging.getLogger(__name__)
 VIDEO_FORMAT = "bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba/b[height<=1080]/b"
 AUDIO_FORMAT = "Audio_Only/worstaudio/bestaudio"
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".aac", ".wav"}
+PROGRESS_TEMPLATE = "download:%(progress._percent_str)s"
 
 
 @dataclass(frozen=True)
@@ -52,6 +57,7 @@ def section_download_command(
     audio_only: bool = False,
     *,
     ffmpeg: str,
+    progress: bool = False,
 ) -> tuple[list[str], float, float]:
     if end <= start:
         raise ClipError("пустой диапазон")
@@ -67,7 +73,7 @@ def section_download_command(
         *yt_dlp_argv(python, ffmpeg),
         "--no-playlist",
         "--no-warnings",
-        "--no-progress",
+        *_progress_flags(progress),
         "--force-overwrites",
         "--retries",
         "5",
@@ -87,12 +93,19 @@ def section_download_command(
     return cmd, padded_start, padded_end
 
 
-def audio_download_command(python: str, url: str, output_template: str, *, ffmpeg: str) -> list[str]:
+def audio_download_command(
+    python: str,
+    url: str,
+    output_template: str,
+    *,
+    ffmpeg: str,
+    progress: bool = False,
+) -> list[str]:
     return [
         *yt_dlp_argv(python, ffmpeg),
         "--no-playlist",
         "--no-warnings",
-        "--no-progress",
+        *_progress_flags(progress),
         "--force-overwrites",
         "--retries",
         "5",
@@ -174,16 +187,74 @@ def parse_metadata(text: str) -> VodMeta:
     return VodMeta(video_id=video_id, duration=duration, channel=login.lower(), height=height)
 
 
-def run_yt_dlp(cmd: list[str], timeout: float) -> str:
+def run_yt_dlp(
+    cmd: list[str],
+    timeout: float,
+    on_progress: Callable[[float], None] | None = None,
+) -> str:
+    if on_progress is None:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ClipError("таймаут скачивания") from exc
+        if proc.returncode != 0:
+            detail = yt_dlp_error_line(proc.stderr, proc.stdout)
+            logger.warning("yt-dlp failed: %s", (proc.stderr or "")[-2000:])
+            raise ClipError(detail)
+        return proc.stdout
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    stdout_parts: list[str] = []
+
+    def _read_stdout() -> None:
+        if process.stdout is None:
+            return
+        for line in process.stdout:
+            stdout_parts.append(line)
+            percent = parse_ytdlp_percent(line)
+            if percent is None or on_progress is None:
+                continue
+            try:
+                on_progress(percent)
+            except Exception:
+                logger.exception("yt-dlp progress")
+
+    reader = threading.Thread(target=_read_stdout)
+    reader.start()
+    stderr_parts: list[str] = []
+    deadline = time.monotonic() + timeout
+    assert process.stderr is not None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        for line in process.stderr:
+            stderr_parts.append(line)
+            if time.monotonic() > deadline:
+                process.kill()
+                raise ClipError("таймаут скачивания")
+            percent = parse_ytdlp_percent(line)
+            if percent is None:
+                continue
+            try:
+                on_progress(percent)
+            except Exception:
+                logger.exception("yt-dlp progress")
+        code = process.wait(timeout=30)
     except subprocess.TimeoutExpired as exc:
+        process.kill()
         raise ClipError("таймаут скачивания") from exc
-    if proc.returncode != 0:
-        detail = yt_dlp_error_line(proc.stderr, proc.stdout)
-        logger.warning("yt-dlp failed: %s", (proc.stderr or "")[-2000:])
+    finally:
+        reader.join(timeout=5)
+    stdout = "".join(stdout_parts)
+    stderr = "".join(stderr_parts)
+    if code != 0:
+        detail = yt_dlp_error_line(stderr, stdout)
+        logger.warning("yt-dlp failed: %s", stderr[-2000:])
         raise ClipError(detail)
-    return proc.stdout
+    return stdout
+
+
+def _progress_flags(enabled: bool) -> list[str]:
+    if not enabled:
+        return ["--no-progress"]
+    return ["--newline", "--progress-template", PROGRESS_TEMPLATE]
 
 
 def newest_media(directory: Path) -> Path:
@@ -216,6 +287,7 @@ def download_section(
     ffmpeg: str,
     audio_only: bool = False,
     python: str | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> SectionDownload:
     directory.mkdir(parents=True, exist_ok=True)
     template = str(directory / ("audio.%(ext)s" if audio_only else "section.%(ext)s"))
@@ -230,8 +302,9 @@ def download_section(
         vod_duration,
         audio_only=audio_only,
         ffmpeg=ffmpeg,
+        progress=on_progress is not None,
     )
-    run_yt_dlp(cmd, timeout=900)
+    run_yt_dlp(cmd, timeout=900, on_progress=on_progress)
     path = newest_media(directory)
     if audio_only:
         return SectionDownload(path, padded_start, padded_end, 0.0, end - start)
@@ -254,15 +327,23 @@ def download_section(
     return SectionDownload(path, padded_start, padded_end, trim, duration)
 
 
-def download_audio(url: str, directory: Path, python: str | None = None, *, ffmpeg: str) -> Path:
+def download_audio(
+    url: str,
+    directory: Path,
+    python: str | None = None,
+    *,
+    ffmpeg: str,
+    on_progress: Callable[[float], None] | None = None,
+) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = audio_download_command(
         python or sys.executable,
         url,
         str(directory / "full.%(ext)s"),
         ffmpeg=ffmpeg,
+        progress=on_progress is not None,
     )
-    run_yt_dlp(cmd, timeout=1800)
+    run_yt_dlp(cmd, timeout=1800, on_progress=on_progress)
     return newest_media(directory)
 
 

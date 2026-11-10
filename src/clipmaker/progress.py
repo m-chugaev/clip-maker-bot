@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import html
+import re
+
+STAGES: tuple[tuple[str, str], ...] = (
+    ("queue", "⏳ в очереди"),
+    ("download", "📥 скачиваю кусок"),
+    ("speech", "🎙 распознаю речь"),
+    ("render", "🎬 монтаж"),
+    ("upload", "📤 отправляю"),
+)
+
+_STAGE_INDEX = {key: index for index, (key, _label) in enumerate(STAGES)}
+_OUT_TIME = re.compile(r"^out_time=(\d+):(\d\d):(\d\d(?:\.\d+)?)$")
+_PERCENT = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+BAR_WIDTH = 8
+
+
+class EditThrottle:
+    def __init__(self, interval: float = 2.5) -> None:
+        self.interval = interval
+        self.last = -1e9
+
+    def allow(self, now: float, force: bool = False) -> bool:
+        if force or now - self.last >= self.interval:
+            self.last = now
+            return True
+        return False
+
+
+def progress_bar(percent: float, width: int = BAR_WIDTH) -> str:
+    pct = max(0.0, min(100.0, percent))
+    filled = int(round(width * pct / 100))
+    if pct >= 100:
+        filled = width
+    elif pct > 0 and filled == 0:
+        filled = 1
+    elif pct < 100 and filled == width:
+        filled = width - 1
+    return f"{'▓' * filled}{'░' * (width - filled)} {int(round(pct))}%"
+
+
+def format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_status(
+    *,
+    index: int,
+    total: int,
+    channel: str,
+    start: str,
+    end: str,
+    elapsed: float,
+    stage: str,
+    percent: float | None = None,
+) -> str:
+    current = _STAGE_INDEX.get(stage, 0)
+    header = (
+        f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end} · {format_elapsed(elapsed)}"
+    )
+    lines = [header]
+    for position, (key, label) in enumerate(STAGES):
+        extra = ""
+        if key == stage and percent is not None and key in {"download", "render"}:
+            extra = " " + progress_bar(percent)
+        if position < current:
+            lines.append(f"✅ {label}")
+        elif position == current:
+            lines.append(f"<b>{label}{extra}</b>")
+        else:
+            lines.append(label)
+    return "\n".join(lines)
+
+
+def format_failure(
+    *,
+    index: int,
+    total: int,
+    channel: str,
+    start: str,
+    end: str,
+    reason: str,
+) -> str:
+    header = f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end}"
+    return f"{header}\n❌ {html.escape(reason)}"
+
+
+def parse_ffmpeg_progress_line(line: str) -> float | None:
+    text = line.strip()
+    match = _OUT_TIME.match(text)
+    if match:
+        return int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+    if text.startswith("out_time_us="):
+        return _number_after(text, 1_000_000)
+    if text.startswith("out_time_ms="):
+        return _number_after(text, 1_000_000)
+    return None
+
+
+def clip_percent(out_seconds: float, duration: float) -> float:
+    if duration <= 0:
+        return 0.0
+    return max(0.0, min(100.0, 100.0 * out_seconds / duration))
+
+
+def parse_ytdlp_percent(line: str) -> float | None:
+    if re.search(r"NA\s*%", line, re.IGNORECASE):
+        return None
+    match = _PERCENT.search(line)
+    if not match:
+        return None
+    value = float(match.group(1))
+    if value > 100:
+        return None
+    return value
+
+
+def _number_after(text: str, divisor: float) -> float | None:
+    raw = text.split("=", 1)[1].strip()
+    try:
+        return int(raw) / divisor
+    except ValueError:
+        return None

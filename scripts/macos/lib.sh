@@ -30,6 +30,19 @@ clipmaker_font() {
   curl -fsSL -o "$font" "https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf"
 }
 
+clipmaker_face_model() {
+  local root="$1"
+  local dest="$root/assets/models/face_detection_yunet_2023mar.onnx"
+  mkdir -p "$root/assets/models"
+  if [[ -s "$dest" ]]; then
+    return 0
+  fi
+  if ! curl -fsSL -o "$dest" "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"; then
+    rm -f "$dest"
+    echo "модель лица не скачалась, останется Haar" >&2
+  fi
+}
+
 clipmaker_ffmpeg_ok() {
   local bin="$1"
   local filters encoders

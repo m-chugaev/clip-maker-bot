@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +41,13 @@ def video_bitrate_for_limit(
     return max(200_000, rate)
 
 
-def ensure_size(ffmpeg: str, path: Path, limit: int, duration: float) -> Path:
+def ensure_size(
+    ffmpeg: str,
+    path: Path,
+    limit: int,
+    duration: float,
+    on_progress: Callable[[float], None] | None = None,
+) -> Path:
     if path.stat().st_size <= limit:
         return path
     current = path
@@ -78,9 +85,12 @@ def ensure_size(ffmpeg: str, path: Path, limit: int, duration: float) -> Path:
             "2",
             "-movflags",
             "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
             str(dest),
         ]
-        run_ffmpeg(cmd, timeout=max(600, duration * 40))
+        run_ffmpeg(cmd, timeout=max(600, duration * 40), on_progress=on_progress, duration=duration)
         if dest.stat().st_size <= limit:
             return dest
         current = dest
@@ -104,6 +114,7 @@ def render_source(
     work: Path,
     title: str,
     words: list[Word] | None = None,
+    on_stage: Callable[[str, float | None], None] | None = None,
 ) -> Path:
     if duration <= 0:
         raise ClipError("пустой диапазон")
@@ -112,6 +123,7 @@ def render_source(
         if not has_audio:
             words = []
         else:
+            _stage(on_stage, "speech", None)
             raw, _seconds = extract_pcm(ffmpeg, source, trim_start, duration)
             words = transcribe_pcm(pcm_from_s16le(raw), settings)
     ass_path: Path | None = None
@@ -162,13 +174,31 @@ def render_source(
         overlay_path,
     )
     logger.info("render %s %.3f+%.3f crf=%s preset=%s", title, trim_start, duration, settings.video_crf, settings.video_preset)
-    run_ffmpeg(cmd, timeout=max(900.0, duration * 90))
+    _stage(on_stage, "render", 0)
+    run_ffmpeg(
+        cmd,
+        timeout=max(900.0, duration * 90),
+        on_progress=(lambda percent: _stage(on_stage, "render", percent)) if on_stage else None,
+        duration=duration,
+    )
     if not output.is_file():
         raise ClipError("рендер не создал файл")
-    return ensure_size(ffmpeg, output, settings.telegram_max_bytes, duration)
+    return ensure_size(
+        ffmpeg,
+        output,
+        settings.telegram_max_bytes,
+        duration,
+        on_progress=(lambda percent: _stage(on_stage, "render", percent)) if on_stage else None,
+    )
 
 
-def run_clip(spec: ClipSpec, settings: Settings, work: Path, ffmpeg: str) -> Path:
+def run_clip(
+    spec: ClipSpec,
+    settings: Settings,
+    work: Path,
+    ffmpeg: str,
+    on_stage: Callable[[str, float | None], None] | None = None,
+) -> Path:
     duration = spec.end - spec.start
     if duration > settings.max_clip_seconds:
         raise ClipError(f"фрагмент длиннее {int(settings.max_clip_seconds)} с")
@@ -176,6 +206,7 @@ def run_clip(spec: ClipSpec, settings: Settings, work: Path, ffmpeg: str) -> Pat
         raise ClipError("слишком короткий фрагмент")
     if spec.vod_duration and spec.end > spec.vod_duration + 1:
         raise ClipError("диапазон за концом VOD")
+    _stage(on_stage, "download", None)
     section = download_section(
         url=spec.url,
         start=spec.start,
@@ -186,7 +217,9 @@ def run_clip(spec: ClipSpec, settings: Settings, work: Path, ffmpeg: str) -> Pat
         vod_duration=spec.vod_duration or None,
         ffmpeg_probe=lambda path: probe_media(ffmpeg, path),
         ffmpeg=ffmpeg,
+        on_progress=(lambda percent: _stage(on_stage, "download", percent)) if on_stage else None,
     )
+    _stage(on_stage, "download", 100)
     info = probe_media(ffmpeg, section.path)
     return render_source(
         ffmpeg=ffmpeg,
@@ -201,4 +234,14 @@ def run_clip(spec: ClipSpec, settings: Settings, work: Path, ffmpeg: str) -> Pat
         settings=settings,
         work=work,
         title=spec.channel,
+        on_stage=on_stage,
     )
+
+
+def _stage(
+    on_stage: Callable[[str, float | None], None] | None,
+    name: str,
+    percent: float | None,
+) -> None:
+    if on_stage is not None:
+        on_stage(name, percent)

@@ -229,6 +229,9 @@ def render_command(
             *encode_args(crf, preset),
             "-t",
             f"{duration:.3f}",
+            "-progress",
+            "pipe:1",
+            "-nostats",
             output,
         ]
     )
