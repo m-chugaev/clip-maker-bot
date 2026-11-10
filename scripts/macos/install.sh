@@ -10,6 +10,7 @@ clipmaker_need_uv
 clipmaker_venv "$ROOT"
 clipmaker_font "$ROOT"
 clipmaker_ffmpeg "$ROOT"
+clipmaker_link_ffmpeg "$ROOT"
 if [[ ! -f "$ROOT/.env" ]]; then
   echo "создай $ROOT/.env из .env.example и запусти скрипт ещё раз" >&2
   exit 1

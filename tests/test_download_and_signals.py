@@ -1,9 +1,12 @@
 import pytest
 
 from clipmaker.download import (
+    audio_download_command,
+    metadata_command,
     parse_metadata,
     resolve_trim,
     section_download_command,
+    yt_dlp_error_line,
 )
 from clipmaker.ffmpeg_util import parse_ffmpeg_probe
 from clipmaker.chat import consume_edges, walk_chat
@@ -43,8 +46,10 @@ def test_section_command_is_only_the_padded_window():
         "out.%(ext)s",
         pad=2,
         tail=0.25,
+        ffmpeg="/opt/clip/assets/bin/ffmpeg",
     )
     assert cmd[cmd.index("--download-sections") + 1] == "*00:01:38.000-00:01:50.250"
+    assert cmd[cmd.index("--ffmpeg-location") + 1] == "/opt/clip/assets/bin/ffmpeg"
     assert padded_start == 98
     assert padded_end == 110.25
     assert isinstance(cmd, list)
@@ -98,9 +103,42 @@ def test_audio_section_does_not_set_merge_format():
         pad=0,
         tail=0,
         audio_only=True,
+        ffmpeg="/opt/clip/assets/bin/ffmpeg",
     )
     assert "--merge-output-format" not in cmd
     assert "--download-sections" in cmd
+
+
+def test_every_yt_dlp_command_sets_ffmpeg_location():
+    ffmpeg = "/Users/me/clip-maker-bot/assets/bin/ffmpeg"
+    section, _start, _end = section_download_command(
+        "python",
+        "https://www.twitch.tv/videos/15",
+        1,
+        2,
+        "section.%(ext)s",
+        pad=0,
+        tail=0,
+        ffmpeg=ffmpeg,
+    )
+    audio = audio_download_command("python", "https://www.twitch.tv/videos/15", "full.%(ext)s", ffmpeg=ffmpeg)
+    meta = metadata_command("python", "https://www.twitch.tv/videos/15", ffmpeg=ffmpeg)
+    for cmd in (section, audio, meta):
+        assert cmd[cmd.index("--ffmpeg-location") + 1] == ffmpeg
+
+
+def test_yt_dlp_error_prefers_missing_ffmpeg_over_part_file():
+    stderr = "\n".join(
+        [
+            "ERROR: m3u8 download detected but ffmpeg could not be found. Please install ffmpeg",
+            "ERROR: unable to download video data: [Errno 2] No such file or directory: '/tmp/section.mp4.part'",
+        ]
+    )
+    line = yt_dlp_error_line(stderr)
+    assert "ffmpeg could not be found" in line
+    assert ".part" not in line
+    assert yt_dlp_error_line("WARNING: x\nERROR: video is private\n") == "ERROR: video is private"
+    assert yt_dlp_error_line("", "plain failure") == "plain failure"
 
 
 def test_metadata_line():

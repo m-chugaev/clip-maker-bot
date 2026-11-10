@@ -12,6 +12,7 @@ clipmaker_need_uv
 clipmaker_venv "$ROOT"
 clipmaker_font "$ROOT"
 clipmaker_ffmpeg "$ROOT"
+clipmaker_link_ffmpeg "$ROOT"
 clipmaker_plist "$ROOT"
 clipmaker_reload
 echo "обновлён com.mikhailchugaev.clip-maker-bot"

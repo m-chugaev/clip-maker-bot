@@ -84,6 +84,19 @@ clipmaker_ffmpeg() {
   fi
 }
 
+clipmaker_link_ffmpeg() {
+  local root="$1"
+  local src="$root/assets/bin/ffmpeg"
+  local dest="$root/.venv/bin/ffmpeg"
+  local target
+  if [[ ! -x "$src" ]]; then
+    return 0
+  fi
+  mkdir -p "$root/.venv/bin"
+  target="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+  ln -sfn "$target" "$dest"
+}
+
 clipmaker_plist() {
   local root="$1"
   local python="$root/.venv/bin/python"

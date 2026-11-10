@@ -116,3 +116,31 @@ clipmaker_venv "{project}"
     assert all("--managed-python" in line for line in venv_lines)
     assert all("--python 3.12" in line for line in venv_lines)
     assert (project / ".venv" / "bin" / "python").is_file()
+
+
+def test_link_ffmpeg_into_venv(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    src = root / "assets" / "bin" / "ffmpeg"
+    src.parent.mkdir(parents=True)
+    _write(src, "#!/bin/sh\nexit 0\n")
+    script = f"""
+set -euo pipefail
+source "{LIB}"
+clipmaker_link_ffmpeg "{root}"
+clipmaker_link_ffmpeg "{root}"
+"""
+    completed = subprocess.run(["bash", "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    dest = root / ".venv" / "bin" / "ffmpeg"
+    assert dest.is_symlink()
+    assert dest.resolve() == src.resolve()
+    missing = tmp_path / "empty"
+    missing.mkdir()
+    quiet = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; source "{LIB}"; clipmaker_link_ffmpeg "{missing}"'],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert quiet.returncode == 0, quiet.stderr
+    assert not (missing / ".venv" / "bin" / "ffmpeg").exists()

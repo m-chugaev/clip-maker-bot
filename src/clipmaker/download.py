@@ -33,6 +33,13 @@ class SectionDownload:
     duration: float
 
 
+def yt_dlp_argv(python: str, ffmpeg: str) -> list[str]:
+    location = (ffmpeg or "").strip()
+    if not location:
+        raise ClipError("ffmpeg не найден")
+    return [python, "-m", "yt_dlp", "--ffmpeg-location", location]
+
+
 def section_download_command(
     python: str,
     url: str,
@@ -43,6 +50,8 @@ def section_download_command(
     tail: float,
     vod_duration: float | None = None,
     audio_only: bool = False,
+    *,
+    ffmpeg: str,
 ) -> tuple[list[str], float, float]:
     if end <= start:
         raise ClipError("пустой диапазон")
@@ -55,9 +64,7 @@ def section_download_command(
     spec = f"*{format_ts(padded_start)}-{format_ts(padded_end)}"
     fmt = AUDIO_FORMAT if audio_only else VIDEO_FORMAT
     cmd = [
-        python,
-        "-m",
-        "yt_dlp",
+        *yt_dlp_argv(python, ffmpeg),
         "--no-playlist",
         "--no-warnings",
         "--no-progress",
@@ -80,11 +87,9 @@ def section_download_command(
     return cmd, padded_start, padded_end
 
 
-def audio_download_command(python: str, url: str, output_template: str) -> list[str]:
+def audio_download_command(python: str, url: str, output_template: str, *, ffmpeg: str) -> list[str]:
     return [
-        python,
-        "-m",
-        "yt_dlp",
+        *yt_dlp_argv(python, ffmpeg),
         "--no-playlist",
         "--no-warnings",
         "--no-progress",
@@ -103,11 +108,9 @@ def audio_download_command(python: str, url: str, output_template: str) -> list[
     ]
 
 
-def metadata_command(python: str, url: str) -> list[str]:
+def metadata_command(python: str, url: str, *, ffmpeg: str) -> list[str]:
     return [
-        python,
-        "-m",
-        "yt_dlp",
+        *yt_dlp_argv(python, ffmpeg),
         "--no-playlist",
         "--no-warnings",
         "--skip-download",
@@ -177,7 +180,7 @@ def run_yt_dlp(cmd: list[str], timeout: float) -> str:
     except subprocess.TimeoutExpired as exc:
         raise ClipError("таймаут скачивания") from exc
     if proc.returncode != 0:
-        detail = _last_line(proc.stderr) or _last_line(proc.stdout) or "yt-dlp"
+        detail = yt_dlp_error_line(proc.stderr, proc.stdout)
         logger.warning("yt-dlp failed: %s", (proc.stderr or "")[-2000:])
         raise ClipError(detail)
     return proc.stdout
@@ -194,8 +197,8 @@ def newest_media(directory: Path) -> Path:
     return max(files, key=lambda path: path.stat().st_mtime)
 
 
-def fetch_metadata(url: str, python: str | None = None) -> VodMeta:
-    cmd = metadata_command(python or sys.executable, url)
+def fetch_metadata(url: str, python: str | None = None, *, ffmpeg: str) -> VodMeta:
+    cmd = metadata_command(python or sys.executable, url, ffmpeg=ffmpeg)
     output = run_yt_dlp(cmd, timeout=120)
     return parse_metadata(output)
 
@@ -210,6 +213,7 @@ def download_section(
     tail: float,
     vod_duration: float | None,
     ffmpeg_probe,
+    ffmpeg: str,
     audio_only: bool = False,
     python: str | None = None,
 ) -> SectionDownload:
@@ -225,6 +229,7 @@ def download_section(
         tail,
         vod_duration,
         audio_only=audio_only,
+        ffmpeg=ffmpeg,
     )
     run_yt_dlp(cmd, timeout=900)
     path = newest_media(directory)
@@ -249,11 +254,33 @@ def download_section(
     return SectionDownload(path, padded_start, padded_end, trim, duration)
 
 
-def download_audio(url: str, directory: Path, python: str | None = None) -> Path:
+def download_audio(url: str, directory: Path, python: str | None = None, *, ffmpeg: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    cmd = audio_download_command(python or sys.executable, url, str(directory / "full.%(ext)s"))
+    cmd = audio_download_command(
+        python or sys.executable,
+        url,
+        str(directory / "full.%(ext)s"),
+        ffmpeg=ffmpeg,
+    )
     run_yt_dlp(cmd, timeout=1800)
     return newest_media(directory)
+
+
+def yt_dlp_error_line(stderr: str, stdout: str = "") -> str:
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    for line in lines:
+        lowered = line.lower()
+        if "ffmpeg could not be found" in lowered or "ffmpeg not found" in lowered:
+            return line[:200]
+    errors = [line for line in lines if line.startswith("ERROR:")]
+    for line in errors:
+        lowered = line.lower()
+        if ".part" in lowered and "no such file" in lowered:
+            continue
+        return line[:200]
+    if errors:
+        return errors[0][:200]
+    return _last_line(stderr) or _last_line(stdout) or "yt-dlp"
 
 
 def _last_line(text: str) -> str:

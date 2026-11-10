@@ -314,7 +314,7 @@ class BotApp:
             return
         try:
             if not session.channel or session.vod_duration <= 0:
-                meta = await asyncio.to_thread(fetch_metadata, session.vod_url)
+                meta = await asyncio.to_thread(fetch_metadata, session.vod_url, ffmpeg=self.ffmpeg)
                 if not self._alive(user_id, generation):
                     return
                 session.channel = meta.channel
@@ -372,6 +372,7 @@ class BotApp:
                 tail=self.settings.section_tail_seconds,
                 vod_duration=session.vod_duration or None,
                 ffmpeg_probe=lambda path: probe_media(self.ffmpeg, path),
+                ffmpeg=self.ffmpeg,
             )
             info = await asyncio.to_thread(probe_media, self.ffmpeg, section.path)
             frame = work / "frame.jpg"

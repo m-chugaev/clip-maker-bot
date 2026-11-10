@@ -35,7 +35,7 @@ def analyze_vod(
     levels: list[float] = []
     audio_path: Path | None = None
     try:
-        audio_path = download_audio(url, work / "audio")
+        audio_path = download_audio(url, work / "audio", ffmpeg=ffmpeg)
         times, levels = measure_loudness(ffmpeg, str(audio_path))
     except ClipError:
         logger.exception("loudness failed")

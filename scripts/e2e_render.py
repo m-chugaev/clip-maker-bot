@@ -179,6 +179,7 @@ def render_twitch(ffmpeg: str, settings, work: Path) -> None:
         tail=settings.section_tail_seconds,
         vod_duration=None,
         ffmpeg_probe=lambda path: probe_media(ffmpeg, path),
+        ffmpeg=ffmpeg,
     )
     info = probe_media(ffmpeg, section.path)
     print(

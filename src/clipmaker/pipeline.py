@@ -185,6 +185,7 @@ def run_clip(spec: ClipSpec, settings: Settings, work: Path, ffmpeg: str) -> Pat
         tail=settings.section_tail_seconds,
         vod_duration=spec.vod_duration or None,
         ffmpeg_probe=lambda path: probe_media(ffmpeg, path),
+        ffmpeg=ffmpeg,
     )
     info = probe_media(ffmpeg, section.path)
     return render_source(
