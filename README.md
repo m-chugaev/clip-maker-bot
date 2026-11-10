@@ -35,7 +35,7 @@ ALLOWED_USER_IDS=111111111
 bash scripts/macos/install.sh
 ```
 
-Скрипт создаёт `.venv` командой `uv venv --python 3.12 --managed-python`, ставит зависимости, шрифт и ffmpeg, затем поднимает LaunchAgent `com.mikhailchugaev.clip-maker-bot`. Логи: `~/Library/Logs/ClipMakerBot/`.
+Скрипт создаёт `.venv` командой `uv venv --python 3.12 --managed-python --allow-existing` и при повторном запуске оставляет уже существующее окружение. Дальше ставит зависимости, шрифт и ffmpeg, затем поднимает LaunchAgent `com.mikhailchugaev.clip-maker-bot`. Логи: `~/Library/Logs/ClipMakerBot/`. В логе строка `polling started` значит, что бот слушает Telegram.
 
 Ручной запуск из корня репозитория:
 

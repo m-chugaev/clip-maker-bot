@@ -9,11 +9,7 @@ ROOT="$(clipmaker_root)"
 cd "$ROOT"
 git pull --ff-only
 clipmaker_need_uv
-if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-  clipmaker_venv "$ROOT"
-else
-  uv pip install --python "$ROOT/.venv/bin/python" -e "$ROOT"
-fi
+clipmaker_venv "$ROOT"
 clipmaker_font "$ROOT"
 clipmaker_ffmpeg "$ROOT"
 clipmaker_plist "$ROOT"
