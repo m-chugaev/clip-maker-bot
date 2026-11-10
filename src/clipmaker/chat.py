@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 
@@ -61,6 +64,7 @@ def walk_chat(
     start: int,
     end: int,
     max_pages: int = 20000,
+    on_offset: Callable[[int], None] | None = None,
 ) -> list[ChatMessage]:
     seen: set[str] = set()
     messages: list[ChatMessage] = []
@@ -69,6 +73,8 @@ def walk_chat(
     stall = 0
     empty = 0
     while offset < end and pages < max_pages:
+        if on_offset is not None:
+            on_offset(offset)
         edges = fetch(int(offset))
         pages += 1
         if not edges:
@@ -122,7 +128,13 @@ def _errors(data: object) -> list[dict]:
     return []
 
 
-def download_chat(video_id: str, start: int, end: int, pause: float = 0.04) -> list[ChatMessage]:
+def download_chat(
+    video_id: str,
+    start: int,
+    end: int,
+    pause: float = 0.04,
+    on_offset: Callable[[int], None] | None = None,
+) -> list[ChatMessage]:
     def fetch(offset: int) -> list[dict]:
         last_error = "чат недоступен"
         for attempt in range(6):
@@ -163,4 +175,60 @@ def download_chat(video_id: str, start: int, end: int, pause: float = 0.04) -> l
             return list(comments.get("edges") or [])
         raise ClipError(last_error)
 
-    return walk_chat(fetch, start, end)
+    return walk_chat(fetch, start, end, on_offset=on_offset)
+
+
+def chat_cache_path(data_dir: Path, video_id: str) -> Path:
+    safe = re.sub(r"[^0-9A-Za-z_-]", "", str(video_id)) or "vod"
+    return Path(data_dir) / "cache" / safe / "chat.json"
+
+
+def read_cached_chat(path: Path) -> list[ChatMessage] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    rows = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    messages: list[ChatMessage] = []
+    for row in rows:
+        if not isinstance(row, dict) or "t" not in row:
+            return None
+        try:
+            stamp = int(row["t"])
+        except (TypeError, ValueError):
+            return None
+        messages.append(ChatMessage(stamp, str(row.get("user") or ""), str(row.get("text") or "")))
+    return messages
+
+
+def write_cached_chat(path: Path, video_id: str, messages: list[ChatMessage]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "video_id": str(video_id),
+        "messages": [{"t": item.t, "user": item.user, "text": item.text} for item in messages],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def load_chat(
+    video_id: str,
+    duration: float,
+    data_dir: Path,
+    on_offset: Callable[[int], None] | None = None,
+) -> list[ChatMessage]:
+    path = chat_cache_path(data_dir, video_id)
+    cached = read_cached_chat(path)
+    if cached is not None:
+        if on_offset is not None:
+            on_offset(int(max(0, duration)))
+        return cached
+    messages = download_chat(video_id, 0, max(1, int(duration) + 1), on_offset=on_offset)
+    try:
+        write_cached_chat(path, video_id, messages)
+    except OSError:
+        pass
+    return messages

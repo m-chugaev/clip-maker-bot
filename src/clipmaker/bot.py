@@ -18,17 +18,28 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from clipmaker import text
-from clipmaker.analyze import analyze_vod
+from clipmaker.chat import load_chat
+from clipmaker.clips import download_clips
 from clipmaker.config import Settings
 from clipmaker.download import download_section, fetch_metadata
 from clipmaker.errors import ClipError, public_error
 from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
-from clipmaker.moments import Candidate, button_label
 from clipmaker.pipeline import ClipSpec, run_clip
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
-from clipmaker.progress import EditThrottle, format_failure, format_status
+from clipmaker.progress import EditThrottle, clip_percent, format_failure, format_status
 from clipmaker.queue import JobQueue
+from clipmaker.suggest import (
+    PAGE_SIZE,
+    SUGGEST_STAGES,
+    Moment,
+    adjust_index,
+    format_moments,
+    moment_buttons,
+    parse_adjust,
+    shift_moment,
+    suggest_moments,
+)
 from clipmaker.timeparse import (
     ParsedMessage,
     TimeRange,
@@ -55,7 +66,10 @@ class Session:
     awaiting: str | None = None
     src_w: int = 1920
     src_h: int = 1080
-    candidates: tuple[Candidate, ...] = ()
+    moments: tuple[Moment, ...] = ()
+    moment_page: int = 0
+    selected: set[int] = field(default_factory=set)
+    list_message_id: int | None = None
     proposal: Crop | None = None
     touched: float = field(default_factory=time.time)
 
@@ -71,6 +85,11 @@ class ClipStatus:
         channel: str,
         start: str,
         end: str,
+        *,
+        title: str | None = None,
+        stages: tuple[tuple[str, str], ...] | None = None,
+        percent_keys: frozenset[str] | None = None,
+        stage: str = "queue",
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -80,8 +99,11 @@ class ClipStatus:
         self.channel = channel
         self.start = start
         self.end = end
+        self.title = title
+        self.stages = stages
+        self.percent_keys = percent_keys
         self.started = time.monotonic()
-        self.stage = "queue"
+        self.stage = stage
         self.percent: float | None = None
         self.closed = False
         self.throttle = EditThrottle(2.5)
@@ -126,6 +148,7 @@ class ClipStatus:
                     start=self.start,
                     end=self.end,
                     reason=reason,
+                    title=self.title,
                 )
             )
 
@@ -136,7 +159,8 @@ class ClipStatus:
                 await self.bot.delete_message(self.chat_id, self.message_id)
             except Exception:
                 logger.warning("status delete failed", exc_info=True)
-                await self._push(f"✅ {html.escape(self.channel)} {self.start}–{self.end}")
+                label = self.title or f"{self.channel} {self.start}–{self.end}"
+                await self._push(f"✅ {html.escape(label)}")
 
     def _body(self) -> str:
         return format_status(
@@ -148,6 +172,9 @@ class ClipStatus:
             elapsed=time.monotonic() - self.started,
             stage=self.stage,
             percent=self.percent,
+            title=self.title,
+            stages=self.stages,
+            percent_keys=self.percent_keys,
         )
 
     async def _push(self, body: str) -> None:
@@ -162,6 +189,14 @@ class ClipStatus:
             if "not modified" in str(exc).lower():
                 return
             logger.warning("status edit failed: %s", exc)
+
+
+def _moment_keyboard(total: int, page: int, selected: set[int]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+        for row in moment_buttons(total, page, selected)
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _crop_keyboard() -> InlineKeyboardMarkup:
@@ -204,7 +239,7 @@ class BotApp:
         self.router.message.register(self.on_presets, Command("presets"))
         self.router.message.register(self.on_overlay, Command("overlay"))
         self.router.message.register(self.on_text, F.text)
-        self.router.callback_query.register(self.on_pick, F.data.startswith("pick:"))
+        self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
 
     def _session(self, user_id: int) -> Session:
@@ -239,7 +274,10 @@ class BotApp:
         session.generation += 1
         session.awaiting = None
         session.ranges = ()
-        session.candidates = ()
+        session.moments = ()
+        session.moment_page = 0
+        session.selected = set()
+        session.list_message_id = None
         session.proposal = None
         await message.answer(text.CANCELLED)
 
@@ -345,6 +383,11 @@ class BotApp:
                     False,
                 )
             return
+        if session.awaiting == "pick" and session.moments:
+            adjustment = parse_adjust(body)
+            if adjustment is not None:
+                await self._adjust_moment(message, session, adjustment)
+                return
         parsed = self._parse_or_none(body)
         if parsed is None:
             await message.answer(text.BAD_RANGE)
@@ -354,33 +397,71 @@ class BotApp:
             return
         await self._begin(message, parsed)
 
-    async def on_pick(self, query: CallbackQuery) -> None:
+    async def on_moment(self, query: CallbackQuery) -> None:
         user = query.from_user
         if user is None or user.id not in self.settings.allowed_user_ids:
             await query.answer()
             return
-        await query.answer()
         message = query.message
         if message is None:
+            await query.answer()
             return
         session = self._session(user.id)
-        if session.awaiting != "pick":
+        if session.awaiting != "pick" or not session.moments:
+            await query.answer()
             await message.answer(text.STALE)
             return
+        session.list_message_id = message.message_id
+        data = query.data or ""
+        if data == "mom:go":
+            if not session.selected:
+                await query.answer(text.NONE_SELECTED)
+                return
+            await query.answer()
+            chosen = [session.moments[index] for index in session.selected if 0 <= index < len(session.moments)]
+            chosen.sort(key=lambda item: item.start)
+            if not chosen:
+                await message.answer(text.NONE_SELECTED)
+                return
+            session.ranges = tuple(TimeRange(item.start, item.end) for item in chosen)
+            session.moments = ()
+            session.selected = set()
+            session.moment_page = 0
+            session.awaiting = None
+            session.generation += 1
+            generation = session.generation
+            await self.queue.submit(lambda: self._dispatch_ranges(user.id, message.chat.id, generation))
+            return
+        if data == "mom:more":
+            if (session.moment_page + 1) * PAGE_SIZE >= len(session.moments):
+                await query.answer(text.NO_MORE)
+                return
+            await query.answer()
+            session.moment_page += 1
+            await self._show_moments(message.chat.id, session)
+            return
+        if data == "mom:back":
+            if session.moment_page <= 0:
+                await query.answer()
+                return
+            await query.answer()
+            session.moment_page -= 1
+            await self._show_moments(message.chat.id, session)
+            return
+        await query.answer()
         try:
-            index = int((query.data or "").split(":", 1)[1])
-            candidate = session.candidates[index]
-        except (IndexError, ValueError):
+            index = int(data.split(":", 1)[1])
+        except ValueError:
             await message.answer(text.STALE)
             return
-        session.ranges = (TimeRange(candidate.start, candidate.end),)
-        session.candidates = ()
-        session.awaiting = None
-        session.generation += 1
-        generation = session.generation
-        await self.queue.submit(
-            lambda: self._dispatch_ranges(user.id, message.chat.id, generation)
-        )
+        if index < 0 or index >= len(session.moments):
+            await message.answer(text.STALE)
+            return
+        if index in session.selected:
+            session.selected.remove(index)
+        else:
+            session.selected.add(index)
+        await self._show_moments(message.chat.id, session)
 
     async def on_crop_choice(self, query: CallbackQuery) -> None:
         user = query.from_user
@@ -464,7 +545,10 @@ class BotApp:
         if parsed.no_webcam:
             session.no_webcam = True
         session.awaiting = None
-        session.candidates = ()
+        session.moments = ()
+        session.moment_page = 0
+        session.selected = set()
+        session.list_message_id = None
         session.proposal = None
         if not session.vod_url:
             await message.answer(text.NEED_URL)
@@ -602,6 +686,11 @@ class BotApp:
         channel: str,
         start: float,
         end: float,
+        *,
+        title: str | None = None,
+        stages: tuple[tuple[str, str], ...] | None = None,
+        percent_keys: frozenset[str] | None = None,
+        stage: str = "queue",
     ) -> ClipStatus | None:
         start_text = format_hms(start)
         end_text = format_hms(end)
@@ -612,7 +701,10 @@ class BotApp:
             start=start_text,
             end=end_text,
             elapsed=0,
-            stage="queue",
+            stage=stage,
+            title=title,
+            stages=stages,
+            percent_keys=percent_keys,
         )
         try:
             message = await self.bot.send_message(chat_id, body, parse_mode="HTML")
@@ -628,6 +720,10 @@ class BotApp:
             channel,
             start_text,
             end_text,
+            title=title,
+            stages=stages,
+            percent_keys=percent_keys,
+            stage=stage,
         )
 
     async def _preview_guess(self, source: Path, work: Path) -> tuple[Path, Crop | None, str | None]:
@@ -706,43 +802,156 @@ class BotApp:
                 await status.task
         shutil.rmtree(work, ignore_errors=True)
 
+    async def _adjust_moment(self, message: Message, session: Session, adjustment: tuple[int, int, int]) -> None:
+        number, start_delta, end_delta = adjustment
+        index = adjust_index(number, session.moment_page, len(session.moments))
+        if index is None:
+            await message.answer(text.BAD_MOMENT)
+            return
+        updated = list(session.moments)
+        updated[index] = shift_moment(
+            updated[index],
+            start_delta,
+            end_delta,
+            session.vod_duration,
+            max_len=self.settings.max_clip_seconds,
+        )
+        session.moments = tuple(updated)
+        await self._show_moments(message.chat.id, session)
+
+    async def _show_moments(self, chat_id: int, session: Session) -> None:
+        body = format_moments(session.vod_id or "", session.moments, session.moment_page, session.selected)
+        markup = _moment_keyboard(len(session.moments), session.moment_page, session.selected)
+        message_id = session.list_message_id
+        if message_id is not None:
+            try:
+                await self.bot.edit_message_text(
+                    body,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                return
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    return
+                logger.warning("moment list edit failed: %s", exc)
+        sent = await self.bot.send_message(
+            chat_id,
+            body,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        session.list_message_id = sent.message_id
+
     async def _job_propose(self, user_id: int, chat_id: int, generation: int) -> None:
         session = self.sessions[user_id]
         if session.vod_duration > self.settings.analyze_max_seconds:
             hours = max(1, int(self.settings.analyze_max_seconds // 3600))
             await self.bot.send_message(chat_id, text.too_long_vod(hours))
             return
-        work = Path(tempfile.mkdtemp(prefix="analyze-", dir=self.settings.temp_dir))
-        try:
-            candidates = await asyncio.to_thread(
-                analyze_vod,
-                session.vod_url,
-                session.vod_id,
-                session.vod_duration,
-                self.settings,
-                work,
-                self.ffmpeg,
-            )
-        except Exception as exc:
-            logger.exception("analyze failed")
-            await self._fail(chat_id, exc)
-            return
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-        if not self._alive(user_id, generation):
-            return
-        if not candidates:
-            await self.bot.send_message(chat_id, text.NO_PEAKS)
-            return
-        session.candidates = tuple(candidates)
-        session.awaiting = "pick"
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=button_label(candidate), callback_data=f"pick:{index}")]
-                for index, candidate in enumerate(candidates)
-            ]
+        vod_id = session.vod_id or ""
+        duration = session.vod_duration
+        channel = session.channel or ""
+        title = f"{channel} · моменты" if channel else "моменты"
+        status = await self._open_status(
+            chat_id,
+            1,
+            1,
+            channel,
+            0,
+            duration,
+            title=title,
+            stages=SUGGEST_STAGES,
+            percent_keys=frozenset({"clips", "chat"}),
+            stage="clips",
         )
-        await self.bot.send_message(chat_id, text.PICK, reply_markup=keyboard)
+        if status is not None:
+            status.task = asyncio.create_task(status.clock())
+        loop = asyncio.get_running_loop()
+
+        def report(stage: str, percent: float | None = None) -> None:
+            if status is None:
+                return
+            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent), loop)
+
+            def _done(item: asyncio.Future) -> None:
+                if item.cancelled():
+                    return
+                exc = item.exception()
+                if exc is not None:
+                    logger.warning("status: %s", exc)
+
+            future.add_done_callback(_done)
+
+        def collect() -> tuple[list[Moment], bool]:
+            clips_failed = False
+            chat_failed = False
+            clips = []
+            messages = []
+            report("clips", None)
+            try:
+                clips = download_clips(vod_id, on_page=lambda _page: report("clips", None))
+            except Exception:
+                logger.warning("viewer clips failed", exc_info=True)
+                clips_failed = True
+            report("chat", 0)
+            last_report = 0.0
+
+            def on_offset(offset: int) -> None:
+                nonlocal last_report
+                now = time.monotonic()
+                if now - last_report < 2 and offset < duration:
+                    return
+                last_report = now
+                report("chat", clip_percent(offset, duration))
+
+            try:
+                messages = load_chat(vod_id, duration, self.settings.data_dir, on_offset=on_offset)
+            except Exception:
+                logger.warning("chat download failed", exc_info=True)
+                chat_failed = True
+            report("rank", None)
+            return suggest_moments(clips, messages, duration), clips_failed and chat_failed
+
+        try:
+            moments, failed = await asyncio.to_thread(collect)
+        except Exception as exc:
+            logger.exception("suggest failed")
+            if status is not None and not status.closed:
+                await status.fail(public_error(exc))
+            else:
+                await self._fail(chat_id, exc)
+            failed = True
+            moments = []
+        finally:
+            if status is not None and status.task is not None:
+                status.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await status.task
+        if not self._alive(user_id, generation):
+            if status is not None and not status.closed:
+                await status.close()
+            return
+        if not moments:
+            if status is not None and not status.closed:
+                if failed:
+                    await status.fail("не разобрал моменты")
+                else:
+                    await status.close()
+            if not failed:
+                await self.bot.send_message(chat_id, text.NO_PEAKS)
+            return
+        if status is not None and not status.closed:
+            await status.close()
+        session = self.sessions[user_id]
+        session.moments = tuple(moments)
+        session.moment_page = 0
+        session.selected = set()
+        session.list_message_id = None
+        session.awaiting = "pick"
+        await self._show_moments(chat_id, session)
 
     async def _fail(self, chat_id: int, exc: BaseException) -> None:
         try:

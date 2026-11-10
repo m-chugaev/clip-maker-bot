@@ -11,7 +11,6 @@ STAGES: tuple[tuple[str, str], ...] = (
     ("upload", "📤 отправляю"),
 )
 
-_STAGE_INDEX = {key: index for index, (key, _label) in enumerate(STAGES)}
 _OUT_TIME = re.compile(r"^out_time=(\d+):(\d\d):(\d\d(?:\.\d+)?)$")
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 BAR_WIDTH = 8
@@ -60,15 +59,23 @@ def format_status(
     elapsed: float,
     stage: str,
     percent: float | None = None,
+    title: str | None = None,
+    stages: tuple[tuple[str, str], ...] | None = None,
+    percent_keys: frozenset[str] | None = None,
 ) -> str:
-    current = _STAGE_INDEX.get(stage, 0)
-    header = (
-        f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end} · {format_elapsed(elapsed)}"
-    )
+    board = stages or STAGES
+    current = {key: position for position, (key, _label) in enumerate(board)}.get(stage, 0)
+    if title:
+        header = f"{html.escape(title)} · {format_elapsed(elapsed)}"
+    else:
+        header = (
+            f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end} · {format_elapsed(elapsed)}"
+        )
+    bars = percent_keys if percent_keys is not None else frozenset({"download", "render"})
     lines = [header]
-    for position, (key, label) in enumerate(STAGES):
+    for position, (key, label) in enumerate(board):
         extra = ""
-        if key == stage and percent is not None and key in {"download", "render"}:
+        if key == stage and percent is not None and key in bars:
             extra = " " + progress_bar(percent)
         if position < current:
             lines.append(f"✅ {label}")
@@ -87,8 +94,12 @@ def format_failure(
     start: str,
     end: str,
     reason: str,
+    title: str | None = None,
 ) -> str:
-    header = f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end}"
+    if title:
+        header = html.escape(title)
+    else:
+        header = f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end}"
     return f"{header}\n❌ {html.escape(reason)}"
 
 

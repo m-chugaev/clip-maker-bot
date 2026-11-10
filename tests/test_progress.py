@@ -49,6 +49,41 @@ def test_status_checklist_highlights_the_current_stage():
     assert "▓" not in speech
 
 
+def test_status_accepts_a_custom_title_and_stages():
+    body = format_status(
+        index=1,
+        total=1,
+        channel="kate",
+        start="0:00",
+        end="1:00:00",
+        elapsed=5,
+        stage="chat",
+        percent=45,
+        title="kate · моменты",
+        stages=(
+            ("clips", "📎 клипы зрителей"),
+            ("chat", "💬 чат"),
+            ("rank", "🔥 отбор"),
+        ),
+        percent_keys=frozenset({"clips", "chat"}),
+    )
+    lines = body.splitlines()
+    assert lines[0] == "kate · моменты · 0:05"
+    assert lines[1] == "✅ 📎 клипы зрителей"
+    assert lines[2] == "<b>💬 чат ▓▓▓▓░░░░ 45%</b>"
+    assert lines[3] == "🔥 отбор"
+    failed = format_failure(
+        index=1,
+        total=1,
+        channel="kate",
+        start="0:00",
+        end="1:00:00",
+        reason="чат недоступен",
+        title="kate · моменты",
+    )
+    assert failed == "kate · моменты\n❌ чат недоступен"
+
+
 def test_failure_line_is_short():
     body = format_failure(
         index=1,
