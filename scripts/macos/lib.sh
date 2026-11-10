@@ -16,7 +16,7 @@ clipmaker_need_uv() {
 clipmaker_venv() {
   local root="$1"
   cd "$root"
-  uv venv --python 3.12 --managed-python
+  uv venv --python 3.12 --managed-python --allow-existing
   uv pip install --python "$root/.venv/bin/python" -e "$root"
 }
 
@@ -32,11 +32,14 @@ clipmaker_font() {
 
 clipmaker_ffmpeg_ok() {
   local bin="$1"
+  local filters encoders
   [[ -x "$bin" ]] || return 1
-  "$bin" -hide_banner -filters 2>/dev/null | grep -w -q chromakey || return 1
-  "$bin" -hide_banner -filters 2>/dev/null | grep -w -q despill || return 1
-  "$bin" -hide_banner -filters 2>/dev/null | grep -w -q ass || return 1
-  "$bin" -hide_banner -encoders 2>/dev/null | grep -w -q libx264 || return 1
+  filters="$("$bin" -hide_banner -filters 2>/dev/null)" || return 1
+  encoders="$("$bin" -hide_banner -encoders 2>/dev/null)" || return 1
+  grep -w -q chromakey <<<"$filters" || return 1
+  grep -w -q despill <<<"$filters" || return 1
+  grep -w -q ass <<<"$filters" || return 1
+  grep -w -q libx264 <<<"$encoders" || return 1
 }
 
 clipmaker_ffmpeg() {

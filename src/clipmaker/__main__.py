@@ -48,6 +48,7 @@ async def async_main() -> None:
     dispatcher.include_router(app.router)
     logging.getLogger(__name__).info("ffmpeg %s users %s", ffmpeg, len(settings.allowed_user_ids))
     await app.queue.start()
+    logging.getLogger(__name__).info("polling started")
     try:
         await dispatcher.start_polling(bot, drop_pending_updates=True)
     finally:
