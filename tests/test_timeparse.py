@@ -1,12 +1,15 @@
 import pytest
 
 from clipmaker.timeparse import (
+    TimeRange,
+    clamp_ranges,
     format_hms,
     format_ts,
     parse_crop_spec,
     parse_message,
     parse_timestamp,
     split_crop_args,
+    split_request,
 )
 
 
@@ -68,6 +71,41 @@ def test_overlay_and_nocam_flags():
     assert cam.no_webcam is True
     both = parse_message("+overlay -overlay 1:00:00-1:00:05")
     assert both.overlay is False
+
+
+def test_bare_numbers_in_a_window_are_hours():
+    plain = parse_message("8-13")
+    marked = parse_message("8ч-13ч")
+    upper = parse_message("8Ч-13Ч")
+    assert plain.ranges[0] == TimeRange(8 * 3600, 13 * 3600)
+    assert marked.ranges[0] == plain.ranges[0]
+    assert upper.ranges[0] == plain.ranges[0]
+    mixed = parse_message("8:30-13")
+    assert mixed.ranges[0].start == 8 * 3600 + 30 * 60
+    assert mixed.ranges[0].end == 13 * 3600
+    clocks = parse_message("8:30-9:10")
+    assert clocks.ranges[0] == TimeRange(8 * 60 + 30, 9 * 60 + 10)
+    long_clip = parse_message("8:00:00-12:30:00")
+    assert long_clip.ranges[0] == TimeRange(8 * 3600, 12 * 3600 + 30 * 60)
+
+
+def test_long_window_clamps_and_short_range_stays_a_clip():
+    vod = 10 * 3600 + 35 * 60
+    clamped = clamp_ranges(parse_message("8-13").ranges, vod)
+    assert clamped[0].start == 8 * 3600
+    assert clamped[0].end == vod
+    clips, windows = split_request(clamped, 180)
+    assert clips == ()
+    assert windows == clamped
+    short = parse_message("1:00-1:30").ranges
+    clips, windows = split_request(short, 180)
+    assert windows == ()
+    assert clips[0].duration == 30
+    clips, windows = split_request((TimeRange(0, 180), TimeRange(200, 381)), 180)
+    assert clips[0].duration == 180
+    assert windows[0].duration == 181
+    with pytest.raises(ValueError):
+        clamp_ranges((TimeRange(12 * 3600, 13 * 3600),), 10 * 3600)
 
 
 def test_format_helpers():

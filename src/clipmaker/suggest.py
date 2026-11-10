@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import math
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from clipmaker.clips import ViewerClip
 from clipmaker.moments import ChatMessage
+from clipmaker.timeparse import format_hms
 
 BIN_SECONDS = 10
 CHAT_LAG = 8.0
@@ -14,6 +18,9 @@ MAX_WINDOW = 60.0
 DEFAULT_WINDOW = 45.0
 PAGE_SIZE = 10
 MAX_MOMENTS = 40
+SEGMENT_SECONDS = 3600
+SEGMENT_KEEP = 10
+_CACHE_VERSION = 1
 BASELINE_RADIUS = 18
 SEED_Z = 2.0
 SEED_COUNT = 4
@@ -72,20 +79,29 @@ def suggest_moments(
     duration: float,
     extra: list[Signal] | None = None,
     limit: int = MAX_MOMENTS,
+    window: tuple[float, float] | None = None,
 ) -> list[Moment]:
     if duration <= 0:
         return []
-    signals = clip_signals(clips, duration) + chat_signals(messages, duration)
+    signals = clip_signals(clips, duration, window) + chat_signals(messages, duration, window)
     if extra:
         signals.extend(extra)
     return merge_signals(signals, duration, limit=limit)
 
 
-def clip_signals(clips: list[ViewerClip], duration: float) -> list[Signal]:
+def clip_signals(
+    clips: list[ViewerClip],
+    duration: float,
+    window: tuple[float, float] | None = None,
+) -> list[Signal]:
     groups: list[dict[str, float]] = []
     ordered = sorted(clips, key=lambda item: (item.offset, -item.views))
+    origin = None if window is None else window[0]
+    limit = None if window is None else window[1]
     for clip in ordered:
         start = clip.offset
+        if origin is not None and (start < origin or start >= (limit or 0)):
+            continue
         end = clip.offset + max(1.0, clip.duration)
         if start >= duration:
             continue
@@ -130,13 +146,24 @@ def clip_signals(clips: list[ViewerClip], duration: float) -> list[Signal]:
     return signals
 
 
-def chat_signals(messages: list[ChatMessage], duration: float) -> list[Signal]:
-    bins = max(1, int(math.ceil(duration / BIN_SECONDS)))
+def chat_signals(
+    messages: list[ChatMessage],
+    duration: float,
+    window: tuple[float, float] | None = None,
+) -> list[Signal]:
+    origin = 0.0 if window is None else max(0.0, window[0])
+    limit = duration if window is None else min(duration, window[1])
+    span = limit - origin
+    if span <= 0:
+        return []
+    bins = max(1, int(math.ceil(span / BIN_SECONDS)))
     counts = [0] * bins
     hot = [0] * bins
     caps = [0] * bins
     for message in messages:
-        index = int(message.t // BIN_SECONDS)
+        if message.t < origin or message.t >= limit:
+            continue
+        index = int((message.t - origin) // BIN_SECONDS)
         if index < 0 or index >= bins:
             continue
         counts[index] += 1
@@ -162,8 +189,8 @@ def chat_signals(messages: list[ChatMessage], duration: float) -> list[Signal]:
     signals: list[Signal] = []
     for cluster in _clusters(seeds):
         peak = max(cluster, key=lambda index: interest[index])
-        first = cluster[0] * BIN_SECONDS
-        last = (cluster[-1] + 1) * BIN_SECONDS
+        first = origin + cluster[0] * BIN_SECONDS
+        last = origin + (cluster[-1] + 1) * BIN_SECONDS
         begin, finish = _cover(float(first), float(last), duration, CHAT_LAG)
         signals.append(
             Signal(
@@ -193,6 +220,167 @@ def merge_signals(signals: list[Signal], duration: float, limit: int = MAX_MOMEN
     moments = [_moment(group, duration) for group in groups]
     moments.sort(key=lambda item: (-item.score, item.start))
     return moments[:limit]
+
+
+def segment_spans(
+    duration: float,
+    windows: Sequence[tuple[float, float]] | None = None,
+    size: float = SEGMENT_SECONDS,
+) -> list[tuple[float, float]]:
+    if duration <= 0 or size <= 0:
+        return []
+    bounds = [(0.0, duration)] if not windows else _merge_bounds(windows, duration)
+    pieces: list[tuple[float, float]] = []
+    for left, right in bounds:
+        cursor = left
+        while right - cursor > 0.05:
+            stop = min(right, cursor + size)
+            if stop <= cursor:
+                break
+            pieces.append((cursor, stop))
+            cursor = stop
+    return pieces
+
+
+def gather_moments(
+    duration: float,
+    spans: Sequence[tuple[float, float]],
+    clips: list[ViewerClip],
+    fetch_messages: Callable[[float, float], list[ChatMessage]],
+    *,
+    keep: int = SEGMENT_KEEP,
+    cache_get: Callable[[float, float], list[Moment] | None] | None = None,
+    cache_put: Callable[[float, float, list[Moment]], None] | None = None,
+) -> list[Moment]:
+    groups: list[list[Moment]] = []
+    for start, end in spans:
+        cached = cache_get(start, end) if cache_get is not None else None
+        if cached is not None:
+            groups.append(list(cached)[:keep])
+            continue
+        messages = fetch_messages(start, end)
+        found = suggest_moments(
+            [clip for clip in clips if start <= clip.offset < end],
+            messages,
+            duration,
+            window=(start, end),
+            limit=keep,
+        )
+        del messages
+        if cache_put is not None:
+            cache_put(start, end, found)
+        groups.append(found)
+    return merge_segment_moments(groups, duration)
+
+
+def merge_segment_moments(groups: Sequence[Sequence[Moment]], duration: float, limit: int = MAX_MOMENTS) -> list[Moment]:
+    signals = [
+        Signal(
+            "segment",
+            moment.start,
+            moment.end,
+            moment.score,
+            moment.clip_count,
+            moment.chat_ratio,
+            moment.audio,
+        )
+        for group in groups
+        for moment in group
+    ]
+    return merge_signals(signals, duration, limit=limit)
+
+
+def chat_progress(offset: float, total: float, index: int = 1, count: int = 1) -> str:
+    clock = f"{_progress_clock(offset, total)} / {_progress_clock(total, total)}"
+    if count > 1:
+        return f"{index}/{count} · {clock}"
+    return clock
+
+
+def segment_cache_path(data_dir: Path, video_id: str, start: float, end: float) -> Path:
+    safe = re.sub(r"[^0-9A-Za-z_-]", "", str(video_id)) or "vod"
+    return Path(data_dir) / "cache" / safe / f"seg-{int(start)}-{int(end)}.json"
+
+
+def read_segment_cache(path: Path, video_id: str, start: float, end: float) -> list[Moment] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(data, dict) or data.get("v") != _CACHE_VERSION:
+        return None
+    if str(data.get("video_id") or "") != str(video_id):
+        return None
+    if abs(float(data.get("start") or -1) - start) > 1 or abs(float(data.get("end") or -1) - end) > 1:
+        return None
+    rows = data.get("moments")
+    if not isinstance(rows, list):
+        return None
+    moments: list[Moment] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        try:
+            moments.append(
+                Moment(
+                    float(row["start"]),
+                    float(row["end"]),
+                    float(row.get("score") or 0),
+                    int(row.get("clip_count") or 0),
+                    float(row.get("chat_ratio") or 0),
+                    float(row.get("audio") or 0),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+    return moments
+
+
+def write_segment_cache(path: Path, video_id: str, start: float, end: float, moments: Sequence[Moment]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "v": _CACHE_VERSION,
+        "video_id": str(video_id),
+        "start": start,
+        "end": end,
+        "moments": [
+            {
+                "start": item.start,
+                "end": item.end,
+                "score": item.score,
+                "clip_count": item.clip_count,
+                "chat_ratio": item.chat_ratio,
+                "audio": item.audio,
+            }
+            for item in moments
+        ],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _merge_bounds(windows: Sequence[tuple[float, float]], duration: float) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(windows):
+        left = max(0.0, start)
+        right = min(duration, end)
+        if right <= left:
+            continue
+        if merged and left <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+            continue
+        merged.append((left, right))
+    return merged
+
+
+def _progress_clock(seconds: float, total: float) -> str:
+    whole = max(0, int(round(max(0.0, min(seconds, total if total > 0 else seconds)))))
+    if total >= 3600:
+        hours, rem = divmod(whole, 3600)
+        minutes, secs = divmod(rem, 60)
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return format_hms(whole)
 
 
 def format_moments(

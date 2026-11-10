@@ -3,10 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-RANGE_RE = re.compile(
-    r"(?P<a>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)"
-    r"\s*[-–—]\s*"
-    r"(?P<b>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)"
+_PART = r"\d{1,3}(?::\d{1,2}){0,2}(?:[.,]\d{1,3})?"
+_RANGE_ANY = re.compile(
+    rf"(?P<a>{_PART})\s*(?P<a_h>ч)?\s*[-–—]\s*(?P<b>{_PART})\s*(?P<b_h>ч)?",
+    re.IGNORECASE,
 )
 URL_RE = re.compile(
     r"(?:https?://)?(?:www\.)?twitch\.tv/videos/(?P<id>\d+)",
@@ -124,14 +124,75 @@ def parse_message(text: str) -> ParsedMessage:
     url_match = URL_RE.search(cleaned)
     vod_id = url_match.group("id") if url_match else None
     url = normalize_vod_url(vod_id) if vod_id else None
+    return ParsedMessage(url, vod_id, tuple(_parse_ranges(cleaned)), overlay, no_webcam)
+
+
+def clamp_ranges(ranges: tuple[TimeRange, ...] | list[TimeRange], duration: float) -> tuple[TimeRange, ...]:
+    clamped: list[TimeRange] = []
+    for item in ranges:
+        start = max(0.0, item.start)
+        end = item.end
+        if duration > 0 and start >= duration:
+            raise ValueError("past end")
+        if duration > 0:
+            end = min(end, duration)
+        if end <= start:
+            raise ValueError("range order")
+        clamped.append(TimeRange(start, end))
+    return tuple(clamped)
+
+
+def split_request(
+    ranges: tuple[TimeRange, ...] | list[TimeRange],
+    limit: float,
+) -> tuple[tuple[TimeRange, ...], tuple[TimeRange, ...]]:
+    clips: list[TimeRange] = []
+    windows: list[TimeRange] = []
+    for item in ranges:
+        if item.duration <= limit:
+            clips.append(item)
+        else:
+            windows.append(item)
+    return tuple(clips), tuple(windows)
+
+
+def _parse_ranges(text: str) -> list[TimeRange]:
     ranges: list[TimeRange] = []
-    for match in RANGE_RE.finditer(cleaned):
-        start = parse_timestamp(match.group("a"))
-        end = parse_timestamp(match.group("b"))
+    for match in _RANGE_ANY.finditer(text):
+        raw_a = match.group("a")
+        raw_b = match.group("b")
+        marked = bool(match.group("a_h") or match.group("b_h"))
+        if marked or _is_bare(raw_a) or _is_bare(raw_b):
+            start = _parse_hour_side(raw_a)
+            end = _parse_hour_side(raw_b)
+        else:
+            start = parse_timestamp(raw_a)
+            end = parse_timestamp(raw_b)
         if end <= start:
             raise ValueError("range order")
         ranges.append(TimeRange(start, end))
-    return ParsedMessage(url, vod_id, tuple(ranges), overlay, no_webcam)
+    return ranges
+
+
+def _is_bare(token: str) -> bool:
+    return re.fullmatch(r"\d{1,3}", token) is not None
+
+
+def _parse_hour_side(token: str) -> float:
+    text = token.strip().replace(",", ".")
+    if _is_bare(text):
+        return int(text) * 3600
+    parts = text.split(":")
+    if len(parts) == 2:
+        try:
+            hours = int(parts[0])
+            minutes = int(parts[1])
+        except ValueError as exc:
+            raise ValueError(token) from exc
+        if hours < 0 or minutes < 0 or minutes >= 60:
+            raise ValueError(token)
+        return hours * 3600 + minutes * 60
+    return parse_timestamp(text)
 
 
 def parse_crop_spec(text: str) -> tuple[int, int, int, int]:

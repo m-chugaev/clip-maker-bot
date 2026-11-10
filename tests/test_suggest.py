@@ -1,21 +1,31 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from clipmaker.chat import chat_cache_path, load_chat, read_cached_chat, walk_chat, write_cached_chat
 from clipmaker.clips import ViewerClip, clip_from_node, walk_clips
 from clipmaker.moments import ChatMessage
 from clipmaker.suggest import (
+    SEGMENT_SECONDS,
+    Moment,
     Signal,
     adjust_index,
+    chat_progress,
     format_moments,
+    gather_moments,
     is_caps,
     is_hot,
     moment_buttons,
     moment_reason,
     parse_adjust,
+    read_segment_cache,
+    segment_cache_path,
+    segment_spans,
     shift_moment,
     suggest_moments,
     twitch_link,
+    write_segment_cache,
 )
 
 
@@ -230,6 +240,75 @@ def test_load_chat_skips_the_network_when_cached(tmp_path, monkeypatch):
 
     monkeypatch.setattr("clipmaker.chat.download_chat", boom)
     assert load_chat("7", 90, tmp_path)[0].text == "LUL"
+
+
+def test_hour_segments_cover_a_long_vod_and_a_search_window():
+    spans = segment_spans(10 * 3600 + 35 * 60)
+    assert spans[0] == (0, SEGMENT_SECONDS)
+    assert spans[-1] == (10 * 3600, 10 * 3600 + 35 * 60)
+    assert all(end - start <= SEGMENT_SECONDS for start, end in spans)
+    window = segment_spans(10 * 3600 + 35 * 60, [(8 * 3600, 12 * 3600 + 30 * 60)])
+    assert window[0][0] == 8 * 3600
+    assert window[-1][1] == 10 * 3600 + 35 * 60
+    assert all(start >= 8 * 3600 for start, _end in window)
+    assert segment_spans(7200, [(3600, 5000), (4800, 7000)]) == [(3600, 7000)]
+
+
+def test_segments_score_locally_and_keep_only_candidates():
+    messages = burst(7200, 100, 16, "KEKW")
+    calls: list[tuple[float, float]] = []
+
+    def fetch(start: float, end: float) -> list[ChatMessage]:
+        calls.append((start, end))
+        assert end - start <= SEGMENT_SECONDS
+        return [item for item in messages if start <= item.t < end]
+
+    found = gather_moments(7200, segment_spans(7200), [], fetch)
+    assert calls == [(0, 3600), (3600, 7200)]
+    assert len(found) == 1
+    assert found[0].start < 3600
+    direct = suggest_moments([], [item for item in messages if item.t < 3600], 3600)
+    assert found[0].chat_ratio == pytest.approx(direct[0].chat_ratio)
+
+
+def test_each_segment_keeps_its_best_candidate_for_the_global_list():
+    clips = [
+        ViewerClip(100, 20, 10),
+        ViewerClip(500, 20, 80),
+        ViewerClip(4000, 20, 40),
+    ]
+    found = gather_moments(7200, [(0, 3600), (3600, 7200)], clips, lambda _start, _end: [], keep=1)
+    assert len(found) == 2
+    assert found[0].start <= 500 <= found[0].end
+    assert any(item.start > 3600 for item in found)
+    assert all(item.clip_count == 1 for item in found)
+
+
+def test_chat_progress_and_segment_cache(tmp_path: Path):
+    assert chat_progress(4 * 3600 + 12 * 60, 10 * 3600 + 35 * 60) == "4:12:00 / 10:35:00"
+    assert chat_progress(4 * 3600 + 12 * 60, 10 * 3600 + 35 * 60, 5, 11) == "5/11 · 4:12:00 / 10:35:00"
+    stored = [Moment(120.0, 165.0, 3.5, clip_count=2, chat_ratio=4.0)]
+    path = segment_cache_path(tmp_path, "2924282282", 0, 3600)
+    write_segment_cache(path, "2924282282", 0, 3600, stored)
+    assert read_segment_cache(path, "2924282282", 0, 3600) == stored
+    assert path.name == "seg-0-3600.json"
+    hits: list[tuple[float, float]] = []
+
+    def fetch(start: float, end: float) -> list[ChatMessage]:
+        hits.append((start, end))
+        return burst(3600, 100, 16, "LUL")
+
+    def cache_get(start: float, end: float):
+        return read_segment_cache(segment_cache_path(tmp_path, "7", start, end), "7", start, end)
+
+    def cache_put(start: float, end: float, moments):
+        write_segment_cache(segment_cache_path(tmp_path, "7", start, end), "7", start, end, moments)
+
+    first = gather_moments(3600, [(0, 3600)], [], fetch, cache_get=cache_get, cache_put=cache_put)
+    assert hits == [(0, 3600)]
+    second = gather_moments(3600, [(0, 3600)], [], fetch, cache_get=cache_get, cache_put=cache_put)
+    assert hits == [(0, 3600)]
+    assert second == first
 
 
 def test_walk_chat_reports_offsets():
