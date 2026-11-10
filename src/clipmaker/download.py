@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from clipmaker.errors import ClipError
+from clipmaker.timeparse import format_ts
+
+logger = logging.getLogger(__name__)
+
+VIDEO_FORMAT = "bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba/b[height<=1080]/b"
+AUDIO_FORMAT = "Audio_Only/worstaudio/bestaudio"
+MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".aac", ".wav"}
+
+
+@dataclass(frozen=True)
+class VodMeta:
+    video_id: str
+    duration: float
+    channel: str
+    height: int
+
+
+@dataclass(frozen=True)
+class SectionDownload:
+    path: Path
+    padded_start: float
+    padded_end: float
+    trim_start: float
+    duration: float
+
+
+def section_download_command(
+    python: str,
+    url: str,
+    start: float,
+    end: float,
+    output_template: str,
+    pad: float,
+    tail: float,
+    vod_duration: float | None = None,
+    audio_only: bool = False,
+) -> tuple[list[str], float, float]:
+    if end <= start:
+        raise ClipError("пустой диапазон")
+    padded_start = max(0.0, start - pad)
+    padded_end = end + tail
+    if vod_duration is not None:
+        padded_end = min(padded_end, max(padded_start + 0.2, vod_duration))
+    if padded_end <= padded_start:
+        raise ClipError("пустой диапазон")
+    spec = f"*{format_ts(padded_start)}-{format_ts(padded_end)}"
+    fmt = AUDIO_FORMAT if audio_only else VIDEO_FORMAT
+    cmd = [
+        python,
+        "-m",
+        "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--force-overwrites",
+        "--retries",
+        "5",
+        "--fragment-retries",
+        "5",
+        "--socket-timeout",
+        "30",
+        "--download-sections",
+        spec,
+        "-f",
+        fmt,
+        *(["--merge-output-format", "mp4"] if not audio_only else []),
+        "-o",
+        output_template,
+        url,
+    ]
+    return cmd, padded_start, padded_end
+
+
+def audio_download_command(python: str, url: str, output_template: str) -> list[str]:
+    return [
+        python,
+        "-m",
+        "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--force-overwrites",
+        "--retries",
+        "5",
+        "--fragment-retries",
+        "5",
+        "--socket-timeout",
+        "30",
+        "-f",
+        AUDIO_FORMAT,
+        "-o",
+        output_template,
+        url,
+    ]
+
+
+def metadata_command(python: str, url: str) -> list[str]:
+    return [
+        python,
+        "-m",
+        "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--print",
+        "%(id)s\x1f%(duration)s\x1f%(uploader_id)s\x1f%(height)s",
+        url,
+    ]
+
+
+def resolve_trim(
+    *,
+    range_start: float,
+    range_end: float,
+    padded_start: float,
+    padded_end: float,
+    file_duration: float,
+    file_start: float,
+) -> tuple[float, float]:
+    requested_span = max(0.0, padded_end - padded_start)
+    extra = file_duration - requested_span
+    lead = file_start if 0 < file_start < 5 else 0.0
+    if extra > 0.35:
+        lead += extra
+    trim = lead + max(0.0, range_start - padded_start)
+    duration = range_end - range_start
+    if trim < 0:
+        trim = 0.0
+    available = file_duration - trim
+    if available < duration - 0.45:
+        raise ClipError("сегмент короче запроса")
+    if trim + duration > file_duration:
+        duration = max(0.0, file_duration - trim)
+    return trim, duration
+
+
+def parse_metadata(text: str) -> VodMeta:
+    line = ""
+    for raw in text.splitlines():
+        if "\x1f" in raw:
+            line = raw.strip()
+    if not line:
+        raise ClipError("не получил метаданные VOD")
+    parts = line.split("\x1f")
+    if len(parts) < 4:
+        raise ClipError("не получил метаданные VOD")
+    raw_id, raw_duration, channel, raw_height = parts[:4]
+    video_id = raw_id[1:] if raw_id.startswith("v") and raw_id[1:].isdigit() else raw_id
+    try:
+        duration = float(raw_duration)
+    except ValueError as exc:
+        raise ClipError("не получил метаданные VOD") from exc
+    height = 0
+    if raw_height and raw_height not in {"NA", "None"}:
+        try:
+            height = int(float(raw_height))
+        except ValueError:
+            height = 0
+    login = (channel or "").strip().lstrip("@")
+    if not login or login in {"NA", "None"}:
+        login = f"vod{video_id}"
+    return VodMeta(video_id=video_id, duration=duration, channel=login.lower(), height=height)
+
+
+def run_yt_dlp(cmd: list[str], timeout: float) -> str:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ClipError("таймаут скачивания") from exc
+    if proc.returncode != 0:
+        detail = _last_line(proc.stderr) or _last_line(proc.stdout) or "yt-dlp"
+        logger.warning("yt-dlp failed: %s", (proc.stderr or "")[-2000:])
+        raise ClipError(detail)
+    return proc.stdout
+
+
+def newest_media(directory: Path) -> Path:
+    files = [
+        path
+        for path in directory.iterdir()
+        if path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES and not path.name.endswith(".part")
+    ]
+    if not files:
+        raise ClipError("сегмент не скачался")
+    return max(files, key=lambda path: path.stat().st_mtime)
+
+
+def fetch_metadata(url: str, python: str | None = None) -> VodMeta:
+    cmd = metadata_command(python or sys.executable, url)
+    output = run_yt_dlp(cmd, timeout=120)
+    return parse_metadata(output)
+
+
+def download_section(
+    *,
+    url: str,
+    start: float,
+    end: float,
+    directory: Path,
+    pad: float,
+    tail: float,
+    vod_duration: float | None,
+    ffmpeg_probe,
+    audio_only: bool = False,
+    python: str | None = None,
+) -> SectionDownload:
+    directory.mkdir(parents=True, exist_ok=True)
+    template = str(directory / ("audio.%(ext)s" if audio_only else "section.%(ext)s"))
+    cmd, padded_start, padded_end = section_download_command(
+        python or sys.executable,
+        url,
+        start,
+        end,
+        template,
+        pad,
+        tail,
+        vod_duration,
+        audio_only=audio_only,
+    )
+    run_yt_dlp(cmd, timeout=900)
+    path = newest_media(directory)
+    if audio_only:
+        return SectionDownload(path, padded_start, padded_end, 0.0, end - start)
+    info = ffmpeg_probe(path)
+    trim, duration = resolve_trim(
+        range_start=start,
+        range_end=end,
+        padded_start=padded_start,
+        padded_end=padded_end,
+        file_duration=info.duration,
+        file_start=info.start_time,
+    )
+    logger.info(
+        "section file=%.3fs requested=%.3fs trim=%.3fs dur=%.3fs",
+        info.duration,
+        padded_end - padded_start,
+        trim,
+        duration,
+    )
+    return SectionDownload(path, padded_start, padded_end, trim, duration)
+
+
+def download_audio(url: str, directory: Path, python: str | None = None) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    cmd = audio_download_command(python or sys.executable, url, str(directory / "full.%(ext)s"))
+    run_yt_dlp(cmd, timeout=1800)
+    return newest_media(directory)
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1][:200] if lines else ""

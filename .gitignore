@@ -1,0 +1,14 @@
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+*.pyc
+*.egg-info/
+dist/
+build/
+data/
+tmp/
+assets/fonts/*.ttf
+assets/bin/*
+!assets/bin/.gitkeep
