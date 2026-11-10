@@ -4,10 +4,14 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from clipmaker.errors import ClipError
+from clipmaker.progress import clip_percent, parse_ffmpeg_progress_line
 
 logger = logging.getLogger(__name__)
 
@@ -86,14 +90,54 @@ def probe_media(ffmpeg: str, path: Path) -> MediaInfo:
         raise
 
 
-def run_ffmpeg(cmd: list[str], timeout: float) -> None:
+def run_ffmpeg(
+    cmd: list[str],
+    timeout: float,
+    on_progress: Callable[[float], None] | None = None,
+    duration: float | None = None,
+) -> None:
+    if on_progress is None:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ClipError("таймаут ffmpeg") from exc
+        if proc.returncode != 0:
+            detail = _tail(proc.stderr)
+            logger.warning("ffmpeg failed: %s", proc.stderr[-2000:])
+            raise ClipError(detail or "ffmpeg")
+        return
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    stderr_parts: list[str] = []
+
+    def _read_stderr() -> None:
+        if process.stderr is not None:
+            stderr_parts.append(process.stderr.read())
+
+    reader = threading.Thread(target=_read_stderr)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    assert process.stdout is not None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        for line in process.stdout:
+            if time.monotonic() > deadline:
+                process.kill()
+                raise ClipError("таймаут ffmpeg")
+            seconds = parse_ffmpeg_progress_line(line)
+            if seconds is None or not duration:
+                continue
+            try:
+                on_progress(clip_percent(seconds, duration))
+            except Exception:
+                logger.exception("ffmpeg progress")
+        code = process.wait(timeout=30)
     except subprocess.TimeoutExpired as exc:
+        process.kill()
         raise ClipError("таймаут ffmpeg") from exc
-    if proc.returncode != 0:
-        detail = _tail(proc.stderr)
-        logger.warning("ffmpeg failed: %s", proc.stderr[-2000:])
+    finally:
+        reader.join(timeout=5)
+    if code != 0:
+        detail = _tail("".join(stderr_parts))
+        logger.warning("ffmpeg failed: %s", "".join(stderr_parts)[-2000:])
         raise ClipError(detail or "ffmpeg")
 
 
@@ -148,6 +192,35 @@ def extract_frame(ffmpeg: str, source: Path, dest: Path, at: float = 0.4) -> Non
     run_ffmpeg(cmd, timeout=120)
     if not dest.is_file():
         raise ClipError("не получил кадр")
+
+
+def extract_frames(ffmpeg: str, source: Path, dest_dir: Path, count: int = 8) -> list[Path]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    info = probe_media(ffmpeg, source)
+    count = max(2, min(count, 10))
+    fps = count / max(info.duration, 0.25)
+    pattern = dest_dir / "f%02d.jpg"
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-vf",
+        f"fps={fps:.4f}",
+        "-frames:v",
+        str(count),
+        "-q:v",
+        "3",
+        str(pattern),
+    ]
+    run_ffmpeg(cmd, timeout=180)
+    frames = sorted(dest_dir.glob("f*.jpg"))
+    if not frames:
+        raise ClipError("не получил кадр")
+    return frames
 
 
 def _tail(text: str) -> str:

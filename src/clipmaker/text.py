@@ -19,8 +19,11 @@ HELP = (
 )
 
 
-def crop_prompt(channel: str, width: int, height: int) -> str:
-    return f"{channel} {width}×{height}\nкроп: x y w h\nили /nocam"
+def crop_prompt(channel: str, width: int, height: int, guess: str | None = None) -> str:
+    head = f"{channel} {width}×{height}"
+    if not guess:
+        return f"{head}\nкроп: x y w h"
+    return f"{head}\n{guess}"
 
 
 def crop_saved(channel: str, x: int, y: int, w: int, h: int) -> str:

@@ -10,5 +10,6 @@ build/
 data/
 tmp/
 assets/fonts/*.ttf
+assets/models/*.onnx
 assets/bin/*
 !assets/bin/.gitkeep

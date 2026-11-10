@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import html
 import logging
 import shutil
 import tempfile
@@ -20,11 +22,12 @@ from clipmaker.analyze import analyze_vod
 from clipmaker.config import Settings
 from clipmaker.download import download_section, fetch_metadata
 from clipmaker.errors import ClipError, public_error
-from clipmaker.ffmpeg_util import extract_frame, probe_media
+from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
 from clipmaker.moments import Candidate, button_label
 from clipmaker.pipeline import ClipSpec, run_clip
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
+from clipmaker.progress import EditThrottle, format_failure, format_status
 from clipmaker.queue import JobQueue
 from clipmaker.timeparse import (
     ParsedMessage,
@@ -34,6 +37,7 @@ from clipmaker.timeparse import (
     parse_message,
     split_crop_args,
 )
+from clipmaker.webcam import detect_webcam, load_frames, model_path, save_preview
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +56,123 @@ class Session:
     src_w: int = 1920
     src_h: int = 1080
     candidates: tuple[Candidate, ...] = ()
+    proposal: Crop | None = None
     touched: float = field(default_factory=time.time)
+
+
+class ClipStatus:
+    def __init__(
+        self,
+        bot: Bot,
+        chat_id: int,
+        message_id: int,
+        index: int,
+        total: int,
+        channel: str,
+        start: str,
+        end: str,
+    ) -> None:
+        self.bot = bot
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.index = index
+        self.total = total
+        self.channel = channel
+        self.start = start
+        self.end = end
+        self.started = time.monotonic()
+        self.stage = "queue"
+        self.percent: float | None = None
+        self.closed = False
+        self.throttle = EditThrottle(2.5)
+        self.lock = asyncio.Lock()
+        self.task: asyncio.Task[None] | None = None
+
+    async def edit(self, stage: str, percent: float | None = None) -> None:
+        async with self.lock:
+            if self.closed:
+                return
+            changed = stage != self.stage
+            self.stage = stage
+            if percent is not None:
+                self.percent = percent
+            elif changed:
+                self.percent = None
+            if not self.throttle.allow(time.monotonic(), force=changed):
+                return
+            await self._push(self._body())
+
+    async def clock(self) -> None:
+        try:
+            while not self.closed:
+                await asyncio.sleep(self.throttle.interval)
+                async with self.lock:
+                    if self.closed:
+                        return
+                    if not self.throttle.allow(time.monotonic()):
+                        continue
+                    await self._push(self._body())
+        except asyncio.CancelledError:
+            raise
+
+    async def fail(self, reason: str) -> None:
+        async with self.lock:
+            self.closed = True
+            await self._push(
+                format_failure(
+                    index=self.index,
+                    total=self.total,
+                    channel=self.channel,
+                    start=self.start,
+                    end=self.end,
+                    reason=reason,
+                )
+            )
+
+    async def close(self) -> None:
+        async with self.lock:
+            self.closed = True
+            try:
+                await self.bot.delete_message(self.chat_id, self.message_id)
+            except Exception:
+                logger.warning("status delete failed", exc_info=True)
+                await self._push(f"✅ {html.escape(self.channel)} {self.start}–{self.end}")
+
+    def _body(self) -> str:
+        return format_status(
+            index=self.index,
+            total=self.total,
+            channel=self.channel,
+            start=self.start,
+            end=self.end,
+            elapsed=time.monotonic() - self.started,
+            stage=self.stage,
+            percent=self.percent,
+        )
+
+    async def _push(self, body: str) -> None:
+        try:
+            await self.bot.edit_message_text(
+                body,
+                chat_id=self.chat_id,
+                message_id=self.message_id,
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                return
+            logger.warning("status edit failed: %s", exc)
+
+
+def _crop_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Подходит", callback_data="crop:ok"),
+                InlineKeyboardButton(text="Без вебки", callback_data="crop:off"),
+            ]
+        ]
+    )
 
 
 def make_bot(settings: Settings) -> Bot:
@@ -85,6 +205,7 @@ class BotApp:
         self.router.message.register(self.on_overlay, Command("overlay"))
         self.router.message.register(self.on_text, F.text)
         self.router.callback_query.register(self.on_pick, F.data.startswith("pick:"))
+        self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
 
     def _session(self, user_id: int) -> Session:
         session = self.sessions.get(user_id)
@@ -119,6 +240,7 @@ class BotApp:
         session.awaiting = None
         session.ranges = ()
         session.candidates = ()
+        session.proposal = None
         await message.answer(text.CANCELLED)
 
     async def on_presets(self, message: Message) -> None:
@@ -260,6 +382,46 @@ class BotApp:
             lambda: self._dispatch_ranges(user.id, message.chat.id, generation)
         )
 
+    async def on_crop_choice(self, query: CallbackQuery) -> None:
+        user = query.from_user
+        if user is None or user.id not in self.settings.allowed_user_ids:
+            await query.answer()
+            return
+        await query.answer()
+        message = query.message
+        if message is None:
+            return
+        session = self._session(user.id)
+        if session.awaiting != "crop" or not session.ranges:
+            await message.answer(text.STALE)
+            return
+        action = (query.data or "").split(":", 1)[-1]
+        session.awaiting = None
+        session.generation += 1
+        generation = session.generation
+        proposal = session.proposal
+        if action == "off":
+            await message.answer("без вебки")
+            await self._enqueue_renders(user.id, message.chat.id, generation, Crop(0, 0, 0, 0, no_webcam=True), True)
+            return
+        if proposal is None:
+            await message.answer(text.BAD_CROP)
+            return
+        if proposal.no_webcam:
+            if session.channel:
+                self.presets.set(session.channel, proposal)
+            session.no_webcam = True
+            await message.answer("без вебки")
+            await self._enqueue_renders(user.id, message.chat.id, generation, proposal, True)
+            return
+        if not session.channel or not self._crop_fits(proposal):
+            await message.answer(text.BAD_CROP)
+            return
+        self.presets.set(session.channel, proposal)
+        await message.answer(text.crop_saved(session.channel or "", proposal.x, proposal.y, proposal.w, proposal.h))
+        session.no_webcam = False
+        await self._enqueue_renders(user.id, message.chat.id, generation, proposal, False)
+
     def _parse_or_none(self, body: str) -> ParsedMessage | None:
         try:
             return parse_message(body)
@@ -303,6 +465,7 @@ class BotApp:
             session.no_webcam = True
         session.awaiting = None
         session.candidates = ()
+        session.proposal = None
         if not session.vod_url:
             await message.answer(text.NEED_URL)
             return
@@ -357,9 +520,13 @@ class BotApp:
         if not session.ranges or not session.vod_url:
             return
         start = session.ranges[0].start
-        end = min(session.ranges[0].end, start + 1.5)
-        if end <= start:
+        end = session.ranges[0].end
+        if end - start > 8:
+            end = start + 8
+        if end - start < 1.5:
             end = start + 1.5
+        if session.vod_duration and end > session.vod_duration:
+            end = max(start + 0.4, session.vod_duration)
         work = Path(tempfile.mkdtemp(prefix="preview-", dir=self.settings.temp_dir))
         try:
             section = await asyncio.to_thread(
@@ -375,17 +542,21 @@ class BotApp:
                 ffmpeg=self.ffmpeg,
             )
             info = await asyncio.to_thread(probe_media, self.ffmpeg, section.path)
-            frame = work / "frame.jpg"
-            await asyncio.to_thread(extract_frame, self.ffmpeg, section.path, frame, 0.2)
+            preview = await self._preview_guess(section.path, work)
             if not self._alive(user_id, generation):
                 return
             session.src_w = info.width
             session.src_h = info.height
+            proposal = preview[1]
+            if proposal is not None and not proposal.no_webcam:
+                proposal = Crop(proposal.x, proposal.y, proposal.w, proposal.h, info.width, info.height)
+            session.proposal = proposal
             session.awaiting = "crop"
             await self.bot.send_photo(
                 chat_id,
-                FSInputFile(frame),
-                caption=text.crop_prompt(session.channel or "", info.width, info.height),
+                FSInputFile(preview[0]),
+                caption=text.crop_prompt(session.channel or "", info.width, info.height, preview[2]),
+                reply_markup=_crop_keyboard(),
             )
         except Exception as exc:
             logger.exception("preview failed")
@@ -405,7 +576,8 @@ class BotApp:
             return
         session = self.sessions[user_id]
         overlay = resolve_overlay(session.overlay, self.prefs.overlay(user_id), self.settings.overlay_default)
-        for item in session.ranges:
+        total = len(session.ranges)
+        for index, item in enumerate(session.ranges, start=1):
             spec = ClipSpec(
                 url=session.vod_url or "",
                 vod_id=session.vod_id or "",
@@ -417,12 +589,99 @@ class BotApp:
                 crop=None if no_webcam else crop,
                 vod_duration=session.vod_duration,
             )
-            await self.queue.submit(lambda spec=spec: self._job_render(chat_id, spec))
+            status = await self._open_status(chat_id, index, total, spec.channel, spec.start, spec.end)
+            if status is not None:
+                status.task = asyncio.create_task(status.clock())
+            await self.queue.submit(lambda spec=spec, status=status: self._job_render(chat_id, spec, status))
 
-    async def _job_render(self, chat_id: int, spec: ClipSpec) -> None:
-        work = Path(tempfile.mkdtemp(prefix="clip-", dir=self.settings.temp_dir))
+    async def _open_status(
+        self,
+        chat_id: int,
+        index: int,
+        total: int,
+        channel: str,
+        start: float,
+        end: float,
+    ) -> ClipStatus | None:
+        start_text = format_hms(start)
+        end_text = format_hms(end)
+        body = format_status(
+            index=index,
+            total=max(total, 1),
+            channel=channel,
+            start=start_text,
+            end=end_text,
+            elapsed=0,
+            stage="queue",
+        )
         try:
-            path = await asyncio.to_thread(run_clip, spec, self.settings, work, self.ffmpeg)
+            message = await self.bot.send_message(chat_id, body, parse_mode="HTML")
+        except Exception:
+            logger.exception("status send failed")
+            return None
+        return ClipStatus(
+            self.bot,
+            chat_id,
+            message.message_id,
+            index,
+            max(total, 1),
+            channel,
+            start_text,
+            end_text,
+        )
+
+    async def _preview_guess(self, source: Path, work: Path) -> tuple[Path, Crop | None, str | None]:
+        dest = work / "preview.jpg"
+        try:
+            paths = await asyncio.to_thread(extract_frames, self.ffmpeg, source, work / "frames", 8)
+            frames = await asyncio.to_thread(load_frames, paths)
+            guess = await asyncio.to_thread(detect_webcam, frames, model=model_path(self.settings.root))
+        except Exception:
+            logger.exception("webcam detect failed")
+            frame = work / "frame.jpg"
+            await asyncio.to_thread(extract_frame, self.ffmpeg, source, frame, 0.2)
+            return frame, None, None
+        if not frames:
+            frame = work / "frame.jpg"
+            await asyncio.to_thread(extract_frame, self.ffmpeg, source, frame, 0.2)
+            return frame, None, None
+        shown = frames[len(frames) // 2]
+        height, width = shown.shape[:2]
+        proposal = None
+        label = None
+        if guess.no_webcam:
+            proposal = Crop(0, 0, 0, 0, width, height, no_webcam=True)
+            label = guess.label()
+        else:
+            proposal = Crop(guess.x, guess.y, guess.w, guess.h, width, height)
+            label = guess.label()
+        await asyncio.to_thread(save_preview, shown, guess, dest)
+        return dest, proposal, label
+
+    async def _job_render(self, chat_id: int, spec: ClipSpec, status: ClipStatus | None = None) -> None:
+        work = Path(tempfile.mkdtemp(prefix="clip-", dir=self.settings.temp_dir))
+        loop = asyncio.get_running_loop()
+
+        def on_stage(stage: str, percent: float | None = None) -> None:
+            if status is None:
+                return
+            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent), loop)
+
+            def _done(item: asyncio.Future) -> None:
+                if item.cancelled():
+                    return
+                exc = item.exception()
+                if exc is not None:
+                    logger.warning("status: %s", exc)
+
+            future.add_done_callback(_done)
+
+        error: BaseException | None = None
+        try:
+            path = await asyncio.to_thread(run_clip, spec, self.settings, work, self.ffmpeg, on_stage)
+            if status is not None:
+                await status.edit("upload", None)
+                await status.close()
             caption = f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}"
             await self.bot.send_video(
                 chat_id,
@@ -435,9 +694,17 @@ class BotApp:
             )
         except Exception as exc:
             logger.exception("render failed")
-            await self._fail(chat_id, exc)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+            error = exc
+        if error is not None:
+            if status is not None and not status.closed:
+                await status.fail(public_error(error))
+            else:
+                await self._fail(chat_id, error)
+        if status is not None and status.task is not None:
+            status.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await status.task
+        shutil.rmtree(work, ignore_errors=True)
 
     async def _job_propose(self, user_id: int, chat_id: int, generation: int) -> None:
         session = self.sessions[user_id]

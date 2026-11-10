@@ -82,6 +82,10 @@ def test_crop_forms():
     assert parse_crop_spec("x=0 y=314 w=397 h=223") == (0, 314, 397, 223)
     assert parse_crop_spec("x=0..397,y=314..537") == (0, 314, 397, 223)
     assert parse_crop_spec("0..397 314..537") == (0, 314, 397, 223)
+    assert parse_crop_spec("0,266 400×222") == (0, 266, 400, 222)
+    assert parse_crop_spec("0 266 400x222") == (0, 266, 400, 222)
+    assert parse_crop_spec("0;266;400;222") == (0, 266, 400, 222)
+    assert parse_crop_spec("0,266 400х222") == (0, 266, 400, 222)
     assert split_crop_args("realkatieb 0 314 397 223") == ("realkatieb", "0 314 397 223")
     assert split_crop_args("0 293 445 251") == (None, "0 293 445 251")
     with pytest.raises(ValueError):
