@@ -159,6 +159,7 @@ class Settings:
     youtube_privacy: str
     youtube_clips_dir: Path
     youtube_index_path: Path
+    jobs_path: Path
 
     @property
     def uses_local_api(self) -> bool:
@@ -243,6 +244,7 @@ def load_settings(
         youtube_privacy=privacy,
         youtube_clips_dir=data_dir / "clips",
         youtube_index_path=data_dir / "youtube_clips.json",
+        jobs_path=data_dir / "jobs.json",
     )
 
 

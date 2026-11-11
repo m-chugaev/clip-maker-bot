@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import html
 import logging
 import math
 import shutil
@@ -17,7 +16,13 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from clipmaker import text
 from clipmaker.chat import download_chat
@@ -27,9 +32,17 @@ from clipmaker.download import download_section, fetch_metadata
 from clipmaker.errors import ClipError, public_error
 from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
+from clipmaker.jobs import (
+    JobStore,
+    SavedJob,
+    clip_from_payload,
+    clip_payload,
+    parse_restart,
+    restart_callback,
+)
 from clipmaker.pipeline import ClipSpec, run_clip
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
-from clipmaker.progress import ChatEditGate, format_failure, format_status
+from clipmaker.progress import ChatEditGate, format_done, format_failure, format_status
 from clipmaker.queue import JobQueue
 from clipmaker.suggest import (
     PAGE_SIZE,
@@ -118,6 +131,7 @@ class ClipStatus:
         percent_keys: frozenset[str] | None = None,
         stage: str = "queue",
         gate: ChatEditGate | None = None,
+        markup: InlineKeyboardMarkup | None = None,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -136,6 +150,7 @@ class ClipStatus:
         self.detail: str | None = None
         self.closed = False
         self.gate = gate or ChatEditGate()
+        self.markup = markup
         self.lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
 
@@ -175,33 +190,40 @@ class ClipStatus:
             raise
 
     async def fail(self, reason: str) -> None:
-        body = format_failure(
-            index=self.index,
-            total=self.total,
-            channel=self.channel,
-            start=self.start,
-            end=self.end,
-            reason=reason,
-            title=self.title,
+        await self._deliver(
+            format_failure(
+                index=self.index,
+                total=self.total,
+                channel=self.channel,
+                start=self.start,
+                end=self.end,
+                reason=text.say(reason),
+                title=self.title,
+            )
         )
+
+    async def finish(self, line: str | None = None) -> None:
+        await self._deliver(
+            format_done(
+                index=self.index,
+                total=self.total,
+                channel=self.channel,
+                start=self.start,
+                end=self.end,
+                title=self.title,
+                line=line or text.DONE,
+            )
+        )
+
+    async def _deliver(self, body: str) -> None:
         async with self.lock:
             self.closed = True
-            decision = self.gate.claim(time.monotonic(), self.message_id, body)
+            decision = self.gate.claim_final(time.monotonic(), self.message_id, body)
             delivered = decision == "same"
             if decision == "send":
                 delivered = await self._send_edit(body)
         if not delivered:
             await self._notify(body)
-
-    async def close(self) -> None:
-        async with self.lock:
-            self.closed = True
-            try:
-                await self.bot.delete_message(self.chat_id, self.message_id)
-            except TelegramRetryAfter as exc:
-                self.gate.block(time.monotonic(), float(exc.retry_after))
-            except Exception:
-                logger.warning("status delete failed", exc_info=True)
 
     def _body(self) -> str:
         return format_status(
@@ -231,6 +253,7 @@ class ClipStatus:
                 chat_id=self.chat_id,
                 message_id=self.message_id,
                 parse_mode="HTML",
+                reply_markup=self.markup,
             )
         except TelegramRetryAfter as exc:
             self.gate.rollback(self.message_id)
@@ -249,7 +272,7 @@ class ClipStatus:
 
     async def _notify(self, body: str) -> None:
         try:
-            await self.bot.send_message(self.chat_id, body, parse_mode="HTML")
+            await self.bot.send_message(self.chat_id, body, parse_mode="HTML", reply_markup=self.markup)
         except TelegramRetryAfter as exc:
             self.gate.block(time.monotonic(), float(exc.retry_after))
             task = asyncio.create_task(self._notify_later(body, float(exc.retry_after)))
@@ -260,7 +283,7 @@ class ClipStatus:
     async def _notify_later(self, body: str, delay: float) -> None:
         await asyncio.sleep(max(0.0, delay))
         try:
-            await self.bot.send_message(self.chat_id, body, parse_mode="HTML")
+            await self.bot.send_message(self.chat_id, body, parse_mode="HTML", reply_markup=self.markup)
         except Exception:
             logger.exception("failed to report status")
 
@@ -291,10 +314,16 @@ def _crop_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Подходит", callback_data="crop:ok"),
-                InlineKeyboardButton(text="Без вебки", callback_data="crop:off"),
+                InlineKeyboardButton(text=text.CROP_OK, callback_data="crop:ok"),
+                InlineKeyboardButton(text=text.CROP_OFF, callback_data="crop:off"),
             ]
         ]
+    )
+
+
+def _restart_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=text.RESTART, callback_data=restart_callback(job_id))]]
     )
 
 
@@ -321,6 +350,8 @@ class BotApp:
         self.prefs = UserPrefs(settings.prefs_path)
         self.clips = ClipStore(settings.youtube_index_path, settings.youtube_clips_dir)
         self.queue = JobQueue()
+        self.jobs = JobStore(settings.jobs_path)
+        self._running: set[str] = set()
         self._yt_busy: set[int] = set()
         self._edit_gates: dict[int, ChatEditGate] = {}
         self.router.message.register(self.on_start, CommandStart())
@@ -334,6 +365,7 @@ class BotApp:
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
         self.router.callback_query.register(self.on_youtube_button, F.data.startswith("yt:"))
+        self.router.callback_query.register(self.on_restart, F.data.startswith("re:"))
 
     def _edit_gate(self, chat_id: int) -> ChatEditGate:
         gate = self._edit_gates.get(chat_id)
@@ -404,8 +436,7 @@ class BotApp:
         if not rows:
             await message.answer(text.PRESETS_EMPTY)
             return
-        lines = [f"{login} {crop.key()}" for login, crop in rows]
-        await message.answer("\n".join(lines))
+        await message.answer(text.presets_text([(login, crop.key()) for login, crop in rows]))
 
     async def on_overlay(self, message: Message, command: CommandObject) -> None:
         if not await self._allowed(message):
@@ -416,7 +447,7 @@ class BotApp:
         elif arg in {"off", "0", "нет", "выкл"}:
             enabled = False
         else:
-            await message.answer("+оверлей / -оверлей")
+            await message.answer(text.OVERLAY_USAGE)
             return
         self.prefs.set_overlay(message.from_user.id, enabled)
         await message.answer(text.OVERLAY_ON if enabled else text.OVERLAY_OFF)
@@ -463,7 +494,7 @@ class BotApp:
         session.no_webcam = True
         session.awaiting = None
         session.generation += 1
-        await message.answer("без вебки")
+        await message.answer(text.NO_WEBCAM)
         if session.ranges:
             await self._enqueue_renders(message.from_user.id, message.chat.id, session.generation, crop, True)
 
@@ -529,7 +560,7 @@ class BotApp:
     async def on_moment(self, query: CallbackQuery) -> None:
         user = query.from_user
         if user is None or user.id not in self.settings.allowed_user_ids:
-            await query.answer()
+            await query.answer(text.ACCESS)
             return
         message = query.message
         if message is None:
@@ -595,7 +626,7 @@ class BotApp:
     async def on_crop_choice(self, query: CallbackQuery) -> None:
         user = query.from_user
         if user is None or user.id not in self.settings.allowed_user_ids:
-            await query.answer()
+            await query.answer(text.ACCESS)
             return
         await query.answer()
         message = query.message
@@ -611,7 +642,7 @@ class BotApp:
         generation = session.generation
         proposal = session.proposal
         if action == "off":
-            await message.answer("без вебки")
+            await message.answer(text.NO_WEBCAM)
             await self._enqueue_renders(user.id, message.chat.id, generation, Crop(0, 0, 0, 0, no_webcam=True), True)
             return
         if proposal is None:
@@ -621,7 +652,7 @@ class BotApp:
             if session.channel:
                 self.presets.set(session.channel, proposal)
             session.no_webcam = True
-            await message.answer("без вебки")
+            await message.answer(text.NO_WEBCAM)
             await self._enqueue_renders(user.id, message.chat.id, generation, proposal, True)
             return
         if not session.channel or not self._crop_fits(proposal):
@@ -715,20 +746,20 @@ class BotApp:
         try:
             clamped = clamp_ranges(session.ranges, session.vod_duration)
         except ValueError as exc:
-            raise ClipError("диапазон за концом VOD") from exc
+            raise ClipError(text.say("диапазон за концом VOD")) from exc
         for item in clamped:
             if item.duration < 0.4:
-                raise ClipError("слишком короткий фрагмент")
+                raise ClipError(text.say("слишком короткий фрагмент"))
         return clamped
 
     def _validate_ranges(self, session: Session) -> None:
         for item in session.ranges:
             if item.duration > self.settings.max_clip_seconds:
-                raise ClipError(f"фрагмент длиннее {int(self.settings.max_clip_seconds)} с")
+                raise ClipError(text.say(f"фрагмент длиннее {int(self.settings.max_clip_seconds)} с"))
             if item.duration < 0.4:
-                raise ClipError("слишком короткий фрагмент")
+                raise ClipError(text.say("слишком короткий фрагмент"))
             if session.vod_duration and item.end > session.vod_duration + 1:
-                raise ClipError("диапазон за концом VOD")
+                raise ClipError(text.say("диапазон за концом VOD"))
 
     async def _dispatch_ranges(self, user_id: int, chat_id: int, generation: int) -> None:
         if not self._alive(user_id, generation):
@@ -818,10 +849,22 @@ class BotApp:
                 crop=None if no_webcam else crop,
                 vod_duration=session.vod_duration,
             )
-            status = await self._open_status(chat_id, index, total, spec.channel, spec.start, spec.end)
+            job_id = self.jobs.save(user_id, chat_id, "clip", clip_payload(spec))
+            status = await self._open_status(
+                chat_id,
+                index,
+                total,
+                spec.channel,
+                spec.start,
+                spec.end,
+                job_id=job_id,
+            )
             if status is not None:
                 status.task = asyncio.create_task(status.clock())
-            await self.queue.submit(lambda spec=spec, status=status: self._job_render(chat_id, spec, status))
+            await self._submit_tracked(
+                job_id,
+                lambda spec=spec, status=status: self._job_render(chat_id, spec, status),
+            )
 
     async def _open_status(
         self,
@@ -836,6 +879,7 @@ class BotApp:
         stages: tuple[tuple[str, str], ...] | None = None,
         percent_keys: frozenset[str] | None = None,
         stage: str = "queue",
+        job_id: str | None = None,
     ) -> ClipStatus | None:
         start_text = format_hms(start)
         end_text = format_hms(end)
@@ -851,8 +895,9 @@ class BotApp:
             stages=stages,
             percent_keys=percent_keys,
         )
+        markup = _restart_keyboard(job_id) if job_id else None
         try:
-            message = await self.bot.send_message(chat_id, body, parse_mode="HTML")
+            message = await self.bot.send_message(chat_id, body, parse_mode="HTML", reply_markup=markup)
         except Exception:
             logger.exception("status send failed")
             return None
@@ -870,6 +915,7 @@ class BotApp:
             percent_keys=percent_keys,
             stage=stage,
             gate=self._edit_gate(chat_id),
+            markup=markup,
         )
 
     async def _preview_guess(self, source: Path, work: Path) -> tuple[Path, Crop | None, str | None]:
@@ -923,8 +969,8 @@ class BotApp:
             path = await asyncio.to_thread(run_clip, spec, self.settings, work, self.ffmpeg, on_stage)
             if status is not None:
                 await status.edit("upload", None)
-                await status.close()
-            caption = f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}"
+                await status.finish()
+            caption = text.say(f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}", emoji="🎬")
             markup = _yt_ask_keyboard() if self._youtube_configured() else None
             sent = await self.bot.send_video(
                 chat_id,
@@ -986,7 +1032,7 @@ class BotApp:
         await self._show_moments(message.chat.id, session)
 
     async def _show_moments(self, chat_id: int, session: Session) -> None:
-        body = format_moments(session.vod_id or "", session.moments, session.moment_page, session.selected)
+        body = f"{text.PICK}\n{format_moments(session.vod_id or '', session.moments, session.moment_page, session.selected)}"
         markup = _moment_keyboard(len(session.moments), session.moment_page, session.selected)
         message_id = session.list_message_id
         if message_id is not None:
@@ -1023,19 +1069,37 @@ class BotApp:
         duration = session.vod_duration
         channel = session.channel or ""
         window_pairs = None if not windows else [(item.start, item.end) for item in windows]
-        title = f"{channel} · моменты" if channel else "моменты"
-        status = await self._open_status(
+        title = text.moments_title(channel)
+        job_id = self.jobs.save(
+            user_id,
             chat_id,
-            1,
-            1,
-            channel,
-            0,
-            duration,
-            title=title,
-            stages=SUGGEST_STAGES,
-            percent_keys=frozenset({"clips", "chat"}),
-            stage="clips",
+            "suggest",
+            {
+                "url": session.vod_url or "",
+                "vod_id": vod_id,
+                "channel": channel,
+                "duration": duration,
+                "windows": window_pairs,
+            },
         )
+        self._running.add(job_id)
+        try:
+            status = await self._open_status(
+                chat_id,
+                1,
+                1,
+                channel,
+                0,
+                duration,
+                title=title,
+                stages=SUGGEST_STAGES,
+                percent_keys=frozenset({"clips", "chat"}),
+                stage="clips",
+                job_id=job_id,
+            )
+        except Exception:
+            self._running.discard(job_id)
+            raise
         if status is not None:
             status.task = asyncio.create_task(status.clock())
         loop = asyncio.get_running_loop()
@@ -1153,25 +1217,26 @@ class BotApp:
             failed = True
             moments = []
         finally:
+            self._running.discard(job_id)
             if status is not None and status.task is not None:
                 status.task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await status.task
         if not self._alive(user_id, generation):
             if status is not None and not status.closed:
-                await status.close()
+                await status.finish(text.CANCELLED)
             return
         if not moments:
             if status is not None and not status.closed:
                 if failed:
-                    await status.fail("не разобрал моменты")
+                    await status.fail(text.NO_MOMENTS)
                 else:
-                    await status.close()
-            if not failed:
+                    await status.finish(text.NO_PEAKS)
+            elif not failed:
                 await self.bot.send_message(chat_id, text.NO_PEAKS)
             return
         if status is not None and not status.closed:
-            await status.close()
+            await status.finish()
         session = self.sessions[user_id]
         session.moments = tuple(moments)
         session.moment_page = 0
@@ -1183,7 +1248,7 @@ class BotApp:
     async def on_youtube_button(self, query: CallbackQuery) -> None:
         user = query.from_user
         if user is None or user.id not in self.settings.allowed_user_ids:
-            await query.answer()
+            await query.answer(text.ACCESS)
             return
         message = query.message
         if message is None:
@@ -1236,18 +1301,32 @@ class BotApp:
             session.awaiting = None
         message_id = action.message_id
         self._yt_busy.add(message_id)
-        status = await self._open_status(
-            message.chat.id,
-            1,
-            1,
-            clip.channel,
-            clip.start,
-            clip.end,
-            title="YouTube",
-            stages=YOUTUBE_STAGES,
-            percent_keys=frozenset({"upload"}),
-            stage="queue",
-        )
+        payload_job = {
+            "path": clip.path,
+            "title": payload,
+            "channel": clip.channel,
+            "start": clip.start,
+            "end": clip.end,
+            "clip_message_id": message_id,
+        }
+        job_id = self.jobs.save(user.id, message.chat.id, "youtube", payload_job)
+        try:
+            status = await self._open_status(
+                message.chat.id,
+                1,
+                1,
+                clip.channel,
+                clip.start,
+                clip.end,
+                title="YouTube",
+                stages=YOUTUBE_STAGES,
+                percent_keys=frozenset({"upload"}),
+                stage="queue",
+                job_id=job_id,
+            )
+        except Exception:
+            self._yt_busy.discard(message_id)
+            raise
         if status is not None:
             status.task = asyncio.create_task(status.clock())
         path = Path(clip.path)
@@ -1258,7 +1337,7 @@ class BotApp:
             await self._job_youtube(chat_id, message_id, path, title, status)
 
         try:
-            await self.queue.submit(lambda: job())
+            await self._submit_tracked(job_id, job)
         except Exception:
             self._yt_busy.discard(message_id)
             if status is not None and status.task is not None:
@@ -1311,10 +1390,10 @@ class BotApp:
         try:
             if error is None:
                 if status is not None:
-                    await status.close()
+                    await status.finish()
                 await self.bot.send_message(
                     chat_id,
-                    f"{shorts_link(video_id)}\n{studio_link(video_id)}",
+                    f"Ссылки на ролик ▶️\n{shorts_link(video_id)}\n{studio_link(video_id)}",
                     disable_web_page_preview=True,
                 )
                 self.clips.forget(message_id)
@@ -1327,7 +1406,7 @@ class BotApp:
             elif status is not None and not status.closed:
                 await status.fail(youtube_error(error))
             else:
-                await self.bot.send_message(chat_id, f"❌ {youtube_error(error)}")
+                await self.bot.send_message(chat_id, text.say(youtube_error(error), emoji="❌"))
         except Exception:
             logger.exception("failed to report youtube result")
         finally:
@@ -1337,8 +1416,113 @@ class BotApp:
                     await status.task
             self._yt_busy.discard(message_id)
 
+    async def _submit_tracked(self, job_id: str, factory) -> None:
+        self._running.add(job_id)
+
+        async def wrapped() -> None:
+            try:
+                await factory()
+            finally:
+                self._running.discard(job_id)
+
+        try:
+            await self.queue.submit(lambda: wrapped())
+        except Exception:
+            self._running.discard(job_id)
+            raise
+
+    async def on_restart(self, query: CallbackQuery) -> None:
+        user = query.from_user
+        if user is None or user.id not in self.settings.allowed_user_ids:
+            await query.answer(text.ACCESS)
+            return
+        job_id = parse_restart(query.data or "")
+        job = self.jobs.get(job_id) if job_id else None
+        if job is None:
+            await query.answer(text.STALE)
+            return
+        if job.user_id != user.id:
+            await query.answer(text.ACCESS)
+            return
+        if job.id in self._running:
+            await query.answer(text.ALREADY_RUNNING)
+            return
+        await query.answer(text.RESTARTED)
+        await self._submit_tracked(job.id, lambda job=job: self._replay(job))
+
+    async def _replay(self, job: SavedJob) -> None:
+        if job.kind == "clip":
+            await self._replay_clip(job)
+            return
+        if job.kind == "suggest":
+            await self._replay_suggest(job)
+            return
+        if job.kind == "youtube":
+            await self._replay_youtube(job)
+
+    async def _replay_clip(self, job: SavedJob) -> None:
+        spec = clip_from_payload(job.payload)
+        new_id = self.jobs.save(job.user_id, job.chat_id, "clip", dict(job.payload))
+        self._running.add(new_id)
+        status = None
+        try:
+            status = await self._open_status(job.chat_id, 1, 1, spec.channel, spec.start, spec.end, job_id=new_id)
+            if status is not None:
+                status.task = asyncio.create_task(status.clock())
+            await self._job_render(job.chat_id, spec, status)
+        finally:
+            self._running.discard(new_id)
+
+    async def _replay_suggest(self, job: SavedJob) -> None:
+        session = self._session(job.user_id)
+        session.generation += 1
+        generation = session.generation
+        payload = job.payload
+        session.vod_url = str(payload.get("url") or "")
+        session.vod_id = str(payload.get("vod_id") or "")
+        session.channel = str(payload.get("channel") or "") or None
+        session.vod_duration = float(payload.get("duration") or 0)
+        raw = payload.get("windows")
+        windows = None
+        if isinstance(raw, list) and raw:
+            windows = tuple(TimeRange(float(item[0]), float(item[1])) for item in raw)
+        await self._job_propose(job.user_id, job.chat_id, generation, windows)
+
+    async def _replay_youtube(self, job: SavedJob) -> None:
+        payload = job.payload
+        path = Path(str(payload.get("path") or ""))
+        title = str(payload.get("title") or "")
+        channel = str(payload.get("channel") or "")
+        start = float(payload.get("start") or 0)
+        end = float(payload.get("end") or 0)
+        clip_message_id = int(payload.get("clip_message_id") or 0)
+        new_id = self.jobs.save(job.user_id, job.chat_id, "youtube", dict(payload))
+        self._running.add(new_id)
+        self._yt_busy.add(clip_message_id)
+        status = None
+        try:
+            status = await self._open_status(
+                job.chat_id,
+                1,
+                1,
+                channel,
+                start,
+                end,
+                title="YouTube",
+                stages=YOUTUBE_STAGES,
+                percent_keys=frozenset({"upload"}),
+                stage="queue",
+                job_id=new_id,
+            )
+            if status is not None:
+                status.task = asyncio.create_task(status.clock())
+            await self._job_youtube(job.chat_id, clip_message_id, path, title, status)
+        finally:
+            self._running.discard(new_id)
+            self._yt_busy.discard(clip_message_id)
+
     async def _fail(self, chat_id: int, exc: BaseException) -> None:
         try:
-            await self.bot.send_message(chat_id, f"❌ {html.escape(public_error(exc))}")
+            await self.bot.send_message(chat_id, text.say(public_error(exc), emoji="❌"))
         except Exception:
             logger.exception("failed to report error")

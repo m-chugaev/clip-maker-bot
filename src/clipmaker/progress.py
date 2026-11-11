@@ -47,6 +47,16 @@ class ChatEditGate:
             return "same"
         if now - self.last < self.interval:
             return "wait"
+        return self._reserve(now, message_id, text)
+
+    def claim_final(self, now: float, message_id: int, text: str) -> str:
+        if now < self.blocked_until:
+            return "blocked"
+        if self.sent.get(message_id) == text:
+            return "same"
+        return self._reserve(now, message_id, text)
+
+    def _reserve(self, now: float, message_id: int, text: str) -> str:
         self.last = now
         self.pending[message_id] = text
         return "send"
@@ -124,6 +134,25 @@ def format_status(
         else:
             lines.append(label)
     return "\n".join(lines)
+
+
+def format_done(
+    *,
+    index: int,
+    total: int,
+    channel: str,
+    start: str,
+    end: str,
+    title: str | None = None,
+    line: str = "Готово ✅",
+) -> str:
+    if title:
+        header = html.escape(title)
+        if header[:1].isalpha():
+            header = header[0].upper() + header[1:]
+    else:
+        header = f"Клип {index}/{total} · {html.escape(channel)} · {start}–{end}"
+    return f"{header}\n{line}"
 
 
 def format_failure(
