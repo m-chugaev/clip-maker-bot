@@ -123,10 +123,11 @@ def format_status(
     lines = [header]
     for position, (key, label) in enumerate(board):
         extra = ""
-        if key == stage and detail:
-            extra = ": " + html.escape(detail)
-        elif key == stage and percent is not None and key in bars:
+        if key == stage and percent is not None and key in bars:
             extra = " " + progress_bar(percent)
+        if key == stage and detail:
+            shown = html.escape(detail)
+            extra = f"{extra} {shown}" if extra else f": {shown}"
         if position < current:
             lines.append(f"✅ {label}")
         elif position == current:

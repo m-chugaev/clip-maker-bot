@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -8,8 +9,14 @@ from aiogram.exceptions import TelegramRetryAfter
 
 from clipmaker.bot import BotApp, ClipStatus
 from clipmaker.config import load_settings
-from clipmaker.download import STALL_TIMEOUT, download_section, run_yt_dlp, section_timeout
+from clipmaker.download import (
+    STALL_TIMEOUT,
+    download_section,
+    run_yt_dlp,
+    section_timeout,
+)
 from clipmaker.errors import ClipError
+from clipmaker.ffmpeg_util import run_ffmpeg
 from clipmaker.progress import ChatEditGate
 from clipmaker.queue import JobQueue
 
@@ -146,11 +153,10 @@ def test_section_timeout_scales_with_length():
 
 
 def test_download_section_uses_length_and_stall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    seen: dict[str, float] = {}
+    calls: list[tuple[list[str], float, float]] = []
 
     def fake(cmd, timeout, on_progress=None, stall_timeout=STALL_TIMEOUT):
-        seen["timeout"] = timeout
-        seen["stall"] = stall_timeout
+        calls.append((list(cmd), timeout, stall_timeout))
         raise ClipError("stop")
 
     monkeypatch.setattr("clipmaker.download.run_yt_dlp", fake)
@@ -166,8 +172,11 @@ def test_download_section_uses_length_and_stall(tmp_path: Path, monkeypatch: pyt
             ffmpeg_probe=lambda path: None,
             ffmpeg="/usr/bin/ffmpeg",
         )
-    assert seen["timeout"] == 600
-    assert seen["stall"] == 120
+    assert "-g" in calls[0][0]
+    assert calls[0][2] == 120
+    assert "--download-sections" in calls[1][0]
+    assert calls[1][1] == 600
+    assert calls[1][2] == 120
 
 
 def test_silent_download_is_killed_on_stall():
@@ -183,6 +192,29 @@ def test_download_wall_clock_follows_segment_budget_not_a_fixed_900():
     with pytest.raises(ClipError, match="таймаут скачивания"):
         run_yt_dlp([sys.executable, "-u", "-c", script], timeout=0.4, stall_timeout=5)
     assert time.monotonic() - started < 3
+
+
+def test_ffmpeg_timeout_kills_the_process_group(tmp_path: Path):
+    marker = tmp_path / "pid"
+    script = "\n".join(
+        [
+            "import pathlib, subprocess, sys, time",
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])",
+            f"pathlib.Path({str(marker)!r}).write_text(str(child.pid))",
+            "time.sleep(60)",
+        ]
+    )
+    started = time.monotonic()
+    with pytest.raises(ClipError, match="таймаут ffmpeg"):
+        run_ffmpeg([sys.executable, "-c", script], timeout=1.2)
+    assert time.monotonic() - started < 5
+    deadline = time.monotonic() + 2
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pid = int(marker.read_text())
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_progress_resets_the_stall_timer():

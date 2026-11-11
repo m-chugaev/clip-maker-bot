@@ -1,17 +1,29 @@
 from __future__ import annotations
 
 import logging
-import os
-import signal
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import httpx
 
 from clipmaker.errors import ClipError
+from clipmaker.ffmpeg_util import kill_group, popen_group, run_ffmpeg
+from clipmaker.hls import (
+    MasterPlaylist,
+    MediaPlaylist,
+    SegmentSpan,
+    choose_variant,
+    parse_playlist,
+    select_segments,
+)
 from clipmaker.progress import parse_ytdlp_percent
 from clipmaker.timeparse import format_ts
 
@@ -194,18 +206,8 @@ def parse_metadata(text: str) -> VodMeta:
     return VodMeta(video_id=video_id, duration=duration, channel=login.lower(), height=height)
 
 
-def _stop_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        process.kill()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
+def _stop_process(process) -> None:
+    kill_group(process)
 
 
 def run_yt_dlp(
@@ -214,13 +216,12 @@ def run_yt_dlp(
     on_progress: Callable[[float], None] | None = None,
     stall_timeout: float = STALL_TIMEOUT,
 ) -> str:
-    process = subprocess.Popen(
+    process = popen_group(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
-        start_new_session=True,
     )
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
@@ -305,6 +306,19 @@ def fetch_metadata(url: str, python: str | None = None, *, ffmpeg: str) -> VodMe
     return parse_metadata(output)
 
 
+SEGMENT_WORKERS = 8
+SEGMENT_ATTEMPTS = 5
+_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+_HTTP_HEADERS = {"User-Agent": "clip-maker-bot"}
+
+
+@dataclass(frozen=True)
+class _Part:
+    url: str
+    dest: Path
+    byterange: tuple[int, int] | None = None
+
+
 def download_section(
     *,
     url: str,
@@ -318,7 +332,7 @@ def download_section(
     ffmpeg: str,
     audio_only: bool = False,
     python: str | None = None,
-    on_progress: Callable[[float], None] | None = None,
+    on_progress: Callable[..., None] | None = None,
 ) -> SectionDownload:
     directory.mkdir(parents=True, exist_ok=True)
     template = str(directory / ("audio.%(ext)s" if audio_only else "section.%(ext)s"))
@@ -335,13 +349,165 @@ def download_section(
         ffmpeg=ffmpeg,
         progress=on_progress is not None,
     )
+    try:
+        return _download_via_segments(
+            url=url,
+            start=start,
+            end=end,
+            padded_start=padded_start,
+            padded_end=padded_end,
+            directory=directory,
+            ffmpeg_probe=ffmpeg_probe,
+            ffmpeg=ffmpeg,
+            audio_only=audio_only,
+            python=python or sys.executable,
+            on_progress=on_progress,
+        )
+    except ClipError as exc:
+        if "пустой диапазон" in str(exc):
+            raise
+        logger.warning("segment download failed (%s), using yt-dlp sections", exc)
+    except Exception as exc:
+        logger.warning("segment download failed (%s), using yt-dlp sections", exc)
+    shutil.rmtree(directory / "parts", ignore_errors=True)
+    return _download_via_ytdlp(
+        cmd,
+        directory=directory,
+        start=start,
+        end=end,
+        padded_start=padded_start,
+        padded_end=padded_end,
+        ffmpeg_probe=ffmpeg_probe,
+        audio_only=audio_only,
+        on_progress=on_progress,
+    )
+
+
+def _download_via_ytdlp(
+    cmd: list[str],
+    *,
+    directory: Path,
+    start: float,
+    end: float,
+    padded_start: float,
+    padded_end: float,
+    ffmpeg_probe,
+    audio_only: bool,
+    on_progress,
+) -> SectionDownload:
     run_yt_dlp(
         cmd,
         timeout=section_timeout(end - start),
         on_progress=on_progress,
         stall_timeout=STALL_TIMEOUT,
     )
-    path = newest_media(directory)
+    return _finish_section(
+        newest_media(directory),
+        start=start,
+        end=end,
+        padded_start=padded_start,
+        padded_end=padded_end,
+        ffmpeg_probe=ffmpeg_probe,
+        audio_only=audio_only,
+    )
+
+
+def _download_via_segments(
+    *,
+    url: str,
+    start: float,
+    end: float,
+    padded_start: float,
+    padded_end: float,
+    directory: Path,
+    ffmpeg_probe,
+    ffmpeg: str,
+    audio_only: bool,
+    python: str,
+    on_progress,
+) -> SectionDownload:
+    deadline = time.monotonic() + section_timeout(end - start)
+    media_urls = resolve_media_urls(
+        python,
+        url,
+        ffmpeg,
+        audio_only,
+        timeout=max(1.0, deadline - time.monotonic()),
+        stall_timeout=STALL_TIMEOUT,
+    )
+    spans = []
+    for index, media_url in enumerate(media_urls):
+        want_audio = audio_only or (len(media_urls) > 1 and index > 0)
+        spans.append(
+            select_segments(
+                load_media_playlist(media_url, audio_only=want_audio),
+                padded_start,
+                padded_end,
+            )
+        )
+    parts_root = directory / "parts"
+    shutil.rmtree(parts_root, ignore_errors=True)
+    parts_root.mkdir(parents=True)
+    folders = []
+    jobs: list[_Part] = []
+    for index, span in enumerate(spans):
+        folder = parts_root / str(index)
+        part_jobs, pieces, init_path = _plan_parts(span, folder)
+        jobs.extend(part_jobs)
+        folders.append((folder, pieces, init_path, span))
+
+    def on_count(done: int, count: int) -> None:
+        _emit_progress(on_progress, done, count)
+
+    download_segment_files(jobs, stall_timeout=STALL_TIMEOUT, deadline=deadline, on_count=on_count)
+    built: list[Path] = []
+    for folder, pieces, init_path, span in folders:
+        dest = folder / ("audio.m4a" if audio_only and len(spans) == 1 else "clip.mp4")
+        _assemble_span(
+            ffmpeg,
+            folder,
+            pieces,
+            init_path,
+            offset=max(0.0, padded_start - span.origin),
+            length=max(0.05, padded_end - padded_start),
+            dest=dest,
+            timeout=max(30.0, deadline - time.monotonic()),
+        )
+        built.append(dest)
+    final = directory / ("audio.m4a" if audio_only else "section.mp4")
+    if len(built) == 1:
+        built[0].replace(final)
+    else:
+        _mux(ffmpeg, built[0], built[1], final, timeout=max(30.0, deadline - time.monotonic()))
+    shutil.rmtree(parts_root, ignore_errors=True)
+    logger.info(
+        "hls section %s..%s segments=%s origin=%.3f",
+        format_ts(padded_start),
+        format_ts(padded_end),
+        sum(len(span.segments) for span in spans),
+        spans[0].origin,
+    )
+    return _finish_section(
+        final,
+        start=start,
+        end=end,
+        padded_start=padded_start,
+        padded_end=padded_end,
+        ffmpeg_probe=ffmpeg_probe,
+        audio_only=audio_only,
+    )
+
+
+def _finish_section(
+    path: Path,
+    *,
+    start: float,
+    end: float,
+    padded_start: float,
+    padded_end: float,
+    ffmpeg_probe,
+    audio_only: bool,
+) -> SectionDownload:
     if audio_only:
         return SectionDownload(path, padded_start, padded_end, 0.0, end - start)
     info = ffmpeg_probe(path)
@@ -361,6 +527,267 @@ def download_section(
         duration,
     )
     return SectionDownload(path, padded_start, padded_end, trim, duration)
+
+
+def resolve_media_urls(
+    python: str,
+    url: str,
+    ffmpeg: str,
+    audio_only: bool,
+    timeout: float,
+    stall_timeout: float,
+) -> list[str]:
+    cmd = [
+        *yt_dlp_argv(python, ffmpeg),
+        "--no-playlist",
+        "--no-warnings",
+        "-g",
+        "-f",
+        AUDIO_FORMAT if audio_only else VIDEO_FORMAT,
+        url,
+    ]
+    output = run_yt_dlp(cmd, timeout=timeout, stall_timeout=stall_timeout)
+    found = [line.strip() for line in output.splitlines() if line.strip().startswith(("http://", "https://"))]
+    if not found:
+        raise ClipError("сегмент не скачался")
+    return found
+
+
+def load_media_playlist(url: str, *, audio_only: bool) -> MediaPlaylist:
+    parsed = _read_playlist(url)
+    hops = 0
+    while isinstance(parsed, MasterPlaylist):
+        hops += 1
+        if hops > 2:
+            raise ClipError("сегмент не скачался")
+        nxt = parsed.audio_url if audio_only and parsed.audio_url else choose_variant(parsed)
+        parsed = _read_playlist(nxt)
+    return parsed
+
+
+def fetch_text(url: str) -> str:
+    with httpx.Client(timeout=_HTTP_TIMEOUT, follow_redirects=True, headers=_HTTP_HEADERS) as client:
+        response = client.get(url)
+        response.raise_for_status()
+        text = response.text
+    if not text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
+        raise ClipError("сегмент не скачался")
+    return text
+
+
+def download_segment_files(
+    parts: list[_Part],
+    *,
+    stall_timeout: float,
+    deadline: float,
+    on_count: Callable[[int, int], None] | None = None,
+) -> None:
+    if not parts:
+        raise ClipError("сегмент не скачался")
+    stop = threading.Event()
+    lock = threading.Lock()
+    last = time.monotonic()
+    done = 0
+    http = httpx.Client(timeout=_HTTP_TIMEOUT, follow_redirects=True, headers=_HTTP_HEADERS)
+
+    def touch() -> None:
+        nonlocal last
+        with lock:
+            last = time.monotonic()
+
+    def one(part: _Part) -> None:
+        nonlocal done
+        _fetch_part(http, part, stop, touch, deadline)
+        with lock:
+            done += 1
+            count = done
+        if on_count is None:
+            return
+        try:
+            on_count(count, len(parts))
+        except Exception:
+            logger.exception("segment progress")
+
+    timed_out = False
+    workers = min(SEGMENT_WORKERS, len(parts))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [pool.submit(one, part) for part in parts]
+    try:
+        while True:
+            if all(item.done() for item in futures):
+                break
+            for item in futures:
+                if not item.done():
+                    continue
+                error = item.exception()
+                if error is not None:
+                    stop.set()
+                    http.close()
+                    raise error
+            now = time.monotonic()
+            with lock:
+                idle = now - last
+            if now > deadline or idle > stall_timeout:
+                timed_out = True
+                stop.set()
+                http.close()
+                raise ClipError("таймаут скачивания")
+            time.sleep(0.2)
+        for item in futures:
+            item.result()
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=True)
+        http.close()
+
+
+def _fetch_part(http: httpx.Client, part: _Part, stop: threading.Event, touch: Callable[[], None], deadline: float) -> None:
+    headers = {}
+    if part.byterange is not None:
+        length, offset = part.byterange
+        headers["Range"] = f"bytes={offset}-{offset + length - 1}"
+    last_error: Exception | None = None
+    for attempt in range(SEGMENT_ATTEMPTS):
+        if stop.is_set() or time.monotonic() > deadline:
+            raise ClipError("таймаут скачивания")
+        temporary = part.dest.with_suffix(part.dest.suffix + ".part")
+        try:
+            with http.stream("GET", part.url, headers=headers) as response:
+                response.raise_for_status()
+                with temporary.open("wb") as handle:
+                    for chunk in response.iter_bytes(64 * 1024):
+                        if stop.is_set() or time.monotonic() > deadline:
+                            raise ClipError("таймаут скачивания")
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        touch()
+            temporary.replace(part.dest)
+            touch()
+            return
+        except ClipError:
+            temporary.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            last_error = exc
+            temporary.unlink(missing_ok=True)
+            if stop.is_set():
+                raise ClipError("таймаут скачивания") from exc
+            time.sleep(min(2.0, 0.25 * (attempt + 1)))
+    raise ClipError("сегмент не скачался") from last_error
+
+
+def _read_playlist(url: str) -> MediaPlaylist | MasterPlaylist:
+    return parse_playlist(fetch_text(url), url)
+
+
+def _plan_parts(span: SegmentSpan, folder: Path) -> tuple[list[_Part], list[tuple[Path, float]], Path | None]:
+    folder.mkdir(parents=True, exist_ok=True)
+    jobs: list[_Part] = []
+    init_path = None
+    if span.init_url:
+        init_path = folder / f"init{_suffix(span.init_url)}"
+        jobs.append(_Part(span.init_url, init_path, None))
+    pieces: list[tuple[Path, float]] = []
+    for index, segment in enumerate(span.segments):
+        dest = folder / f"{index:05d}{_suffix(segment.url)}"
+        jobs.append(_Part(segment.url, dest, segment.byterange))
+        pieces.append((dest, segment.duration))
+    return jobs, pieces, init_path
+
+
+def _assemble_span(
+    ffmpeg: str,
+    folder: Path,
+    pieces: list[tuple[Path, float]],
+    init_path: Path | None,
+    *,
+    offset: float,
+    length: float,
+    dest: Path,
+    timeout: float,
+) -> None:
+    playlist = folder / "slice.m3u8"
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-TARGETDURATION:20",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+    ]
+    if init_path is not None:
+        lines.append(f'#EXT-X-MAP:URI="{init_path.name}"')
+    for path, duration in pieces:
+        lines.append(f"#EXTINF:{duration:.3f},")
+        lines.append(path.name)
+    lines.append("#EXT-X-ENDLIST")
+    playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,crypto,data",
+        "-ss",
+        f"{max(0.0, offset):.3f}",
+        "-i",
+        str(playlist),
+        "-t",
+        f"{length:.3f}",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+        str(dest),
+    ]
+    run_ffmpeg(cmd, timeout=timeout)
+
+
+def _mux(ffmpeg: str, video: Path, audio: Path, dest: Path, *, timeout: float) -> None:
+    run_ffmpeg(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video),
+            "-i",
+            str(audio),
+            "-c",
+            "copy",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ],
+        timeout=timeout,
+    )
+
+
+def _emit_progress(on_progress, done: int, total: int) -> None:
+    if on_progress is None or total <= 0:
+        return
+    percent = 100.0 * done / total
+    detail = f"{done}/{total}"
+    try:
+        on_progress(percent, detail)
+    except TypeError:
+        on_progress(percent)
+
+
+def _suffix(url: str) -> str:
+    suffix = Path(unquote(urlparse(url).path)).suffix.lower()
+    if suffix in {".ts", ".m4s", ".mp4", ".m4a", ".aac", ".mp3"}:
+        return suffix
+    return ".ts"
 
 
 def download_audio(
