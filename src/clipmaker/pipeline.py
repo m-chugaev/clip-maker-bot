@@ -217,7 +217,9 @@ def run_clip(
         vod_duration=spec.vod_duration or None,
         ffmpeg_probe=lambda path: probe_media(ffmpeg, path),
         ffmpeg=ffmpeg,
-        on_progress=(lambda percent: _stage(on_stage, "download", percent)) if on_stage else None,
+        on_progress=(
+            (lambda percent, detail=None: _stage(on_stage, "download", percent, detail)) if on_stage else None
+        ),
     )
     _stage(on_stage, "download", 100)
     info = probe_media(ffmpeg, section.path)
@@ -239,9 +241,10 @@ def run_clip(
 
 
 def _stage(
-    on_stage: Callable[[str, float | None], None] | None,
+    on_stage: Callable[..., None] | None,
     name: str,
     percent: float | None,
+    detail: str | None = None,
 ) -> None:
     if on_stage is not None:
-        on_stage(name, percent)
+        on_stage(name, percent, detail)

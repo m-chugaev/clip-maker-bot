@@ -950,10 +950,10 @@ class BotApp:
         work = Path(tempfile.mkdtemp(prefix="clip-", dir=self.settings.temp_dir))
         loop = asyncio.get_running_loop()
 
-        def on_stage(stage: str, percent: float | None = None) -> None:
+        def on_stage(stage: str, percent: float | None = None, detail: str | None = None) -> None:
             if status is None:
                 return
-            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent), loop)
+            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent, detail), loop)
 
             def _done(item: asyncio.Future) -> None:
                 if item.cancelled():

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -90,37 +92,62 @@ def probe_media(ffmpeg: str, path: Path) -> MediaInfo:
         raise
 
 
+def kill_group(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def popen_group(cmd: list[str], **kwargs) -> subprocess.Popen:
+    return subprocess.Popen(cmd, start_new_session=True, **kwargs)
+
+
 def run_ffmpeg(
     cmd: list[str],
     timeout: float,
     on_progress: Callable[[float], None] | None = None,
     duration: float | None = None,
 ) -> None:
+    process = popen_group(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
     if on_progress is None:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            _stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            kill_group(process)
             raise ClipError("таймаут ffmpeg") from exc
-        if proc.returncode != 0:
-            detail = _tail(proc.stderr)
-            logger.warning("ffmpeg failed: %s", proc.stderr[-2000:])
+        if process.returncode != 0:
+            detail = _tail(stderr)
+            logger.warning("ffmpeg failed: %s", (stderr or "")[-2000:])
             raise ClipError(detail or "ffmpeg")
         return
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     stderr_parts: list[str] = []
 
     def _read_stderr() -> None:
         if process.stderr is not None:
             stderr_parts.append(process.stderr.read())
 
-    reader = threading.Thread(target=_read_stderr)
+    reader = threading.Thread(target=_read_stderr, daemon=True)
     reader.start()
     deadline = time.monotonic() + timeout
     assert process.stdout is not None
     try:
         for line in process.stdout:
             if time.monotonic() > deadline:
-                process.kill()
+                kill_group(process)
                 raise ClipError("таймаут ffmpeg")
             seconds = parse_ffmpeg_progress_line(line)
             if seconds is None or not duration:
@@ -131,9 +158,11 @@ def run_ffmpeg(
                 logger.exception("ffmpeg progress")
         code = process.wait(timeout=30)
     except subprocess.TimeoutExpired as exc:
-        process.kill()
+        kill_group(process)
         raise ClipError("таймаут ffmpeg") from exc
     finally:
+        if process.poll() is None:
+            kill_group(process)
         reader.join(timeout=5)
     if code != 0:
         detail = _tail("".join(stderr_parts))
