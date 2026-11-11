@@ -22,6 +22,7 @@ class _Bot:
     def __init__(self) -> None:
         self.edits: list[str] = []
         self.sent: list[str] = []
+        self.deleted: list[int] = []
         self.edit_mode = "ok"
         self.send_mode = "ok"
         self._ids = 0
@@ -40,7 +41,7 @@ class _Bot:
         return type("Msg", (), {"message_id": self._ids})()
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
-        return None
+        self.deleted.append(message_id)
 
 
 def _status(bot: _Bot, gate: ChatEditGate, message_id: int) -> ClipStatus:
@@ -63,7 +64,8 @@ def test_parallel_statuses_share_a_gate_and_final_error_is_a_new_message():
         assert len(bot.edits) == 1
         assert len(bot.sent) == 1
         assert "❌" in bot.sent[0]
-        assert "таймаут скачивания" in bot.sent[0]
+        assert "Таймаут скачивания" in bot.sent[0]
+        assert bot.sent[0].rstrip()[-1] == "⚠" or "⚠️" in bot.sent[0]
 
     asyncio.run(run())
 
@@ -80,7 +82,7 @@ def test_retry_after_on_the_final_message_is_sent_later():
         assert bot.sent == []
         await asyncio.sleep(0.2)
         assert len(bot.sent) == 1
-        assert "таймаут скачивания" in bot.sent[0]
+        assert "Таймаут скачивания" in bot.sent[0]
 
     asyncio.run(run())
 
@@ -111,6 +113,25 @@ def test_one_chat_shares_one_gate(tmp_path: Path):
         assert first is not None and second is not None and other is not None
         assert first.gate is second.gate
         assert first.gate is not other.gate
+
+    asyncio.run(run())
+
+
+def test_finish_edits_the_status_and_does_not_delete_it():
+    async def run() -> None:
+        bot = _Bot()
+        gate = ChatEditGate(5)
+        status = _status(bot, gate, 10)
+        await status.edit("render", 40)
+        await status.finish()
+        assert bot.deleted == []
+        assert bot.edits[-1].endswith("Готово ✅")
+        assert bot.sent == []
+        bot.edit_mode = "retry"
+        failed = _status(bot, gate, 11)
+        await failed.fail("таймаут скачивания")
+        assert 11 not in bot.deleted
+        assert any("Таймаут скачивания" in item for item in bot.sent)
 
     asyncio.run(run())
 

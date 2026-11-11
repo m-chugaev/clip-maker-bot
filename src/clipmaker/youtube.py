@@ -237,7 +237,7 @@ def load_credentials(token_path: Path):
     from google.oauth2.credentials import Credentials
 
     if not token_path.is_file():
-        raise ClipError("нет входа в YouTube")
+        raise ClipError("Нет входа в YouTube 🔑")
     creds = Credentials.from_authorized_user_file(str(token_path), [UPLOAD_SCOPE])
     if creds.valid:
         return creds
@@ -245,10 +245,10 @@ def load_credentials(token_path: Path):
         try:
             creds.refresh(Request())
         except RefreshError as exc:
-            raise ClipError("вход YouTube протух") from exc
+            raise ClipError("Вход YouTube протух 🔑") from exc
         save_token(token_path, creds)
         return creds
-    raise ClipError("нет входа в YouTube")
+    raise ClipError("Нет входа в YouTube 🔑")
 
 
 def run_resumable(request, on_progress) -> str:
@@ -259,7 +259,7 @@ def run_resumable(request, on_progress) -> str:
             on_progress(float(status.progress()) * 100.0)
     video_id = str((response or {}).get("id") or "")
     if not video_id:
-        raise ClipError("YouTube не вернул id")
+        raise ClipError("YouTube не вернул id 🤷")
     return video_id
 
 
