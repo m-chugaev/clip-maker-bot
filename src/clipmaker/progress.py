@@ -28,6 +28,43 @@ class EditThrottle:
         return False
 
 
+class ChatEditGate:
+    def __init__(self, interval: float = 5.0) -> None:
+        self.interval = interval
+        self.last = -1e9
+        self.blocked_until = 0.0
+        self.sent: dict[int, str] = {}
+        self.pending: dict[int, str] = {}
+        self.tasks: set[object] = set()
+
+    def block(self, now: float, retry_after: float) -> None:
+        self.blocked_until = max(self.blocked_until, now + max(0.0, retry_after))
+
+    def claim(self, now: float, message_id: int, text: str) -> str:
+        if now < self.blocked_until:
+            return "blocked"
+        if self.sent.get(message_id) == text:
+            return "same"
+        if now - self.last < self.interval:
+            return "wait"
+        self.last = now
+        self.pending[message_id] = text
+        return "send"
+
+    def commit(self, message_id: int) -> None:
+        if message_id in self.pending:
+            self.sent[message_id] = self.pending.pop(message_id)
+
+    def rollback(self, message_id: int) -> None:
+        self.pending.pop(message_id, None)
+
+    def track(self, task: object) -> None:
+        self.tasks.add(task)
+        done = getattr(task, "add_done_callback", None)
+        if done is not None:
+            done(self.tasks.discard)
+
+
 def progress_bar(percent: float, width: int = BAR_WIDTH) -> str:
     pct = max(0.0, min(100.0, percent))
     filled = int(round(width * pct / 100))

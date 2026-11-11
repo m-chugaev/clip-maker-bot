@@ -15,6 +15,7 @@ from aiogram import Bot, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -28,7 +29,7 @@ from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
 from clipmaker.pipeline import ClipSpec, run_clip
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
-from clipmaker.progress import EditThrottle, format_failure, format_status
+from clipmaker.progress import ChatEditGate, format_failure, format_status
 from clipmaker.queue import JobQueue
 from clipmaker.suggest import (
     PAGE_SIZE,
@@ -116,6 +117,7 @@ class ClipStatus:
         stages: tuple[tuple[str, str], ...] | None = None,
         percent_keys: frozenset[str] | None = None,
         stage: str = "queue",
+        gate: ChatEditGate | None = None,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -133,7 +135,7 @@ class ClipStatus:
         self.percent: float | None = None
         self.detail: str | None = None
         self.closed = False
-        self.throttle = EditThrottle(2.5)
+        self.gate = gate or ChatEditGate()
         self.lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
 
@@ -145,6 +147,7 @@ class ClipStatus:
         *,
         force: bool = False,
     ) -> None:
+        del force
         async with self.lock:
             if self.closed:
                 return
@@ -158,47 +161,47 @@ class ClipStatus:
                 self.percent = percent
             elif changed:
                 self.percent = None
-            if not self.throttle.allow(time.monotonic(), force=changed or force):
-                return
-            await self._push(self._body())
+            await self._publish(self._body())
 
     async def clock(self) -> None:
         try:
             while not self.closed:
-                await asyncio.sleep(self.throttle.interval)
+                await asyncio.sleep(self.gate.interval)
                 async with self.lock:
                     if self.closed:
                         return
-                    if not self.throttle.allow(time.monotonic()):
-                        continue
-                    await self._push(self._body())
+                    await self._publish(self._body())
         except asyncio.CancelledError:
             raise
 
     async def fail(self, reason: str) -> None:
+        body = format_failure(
+            index=self.index,
+            total=self.total,
+            channel=self.channel,
+            start=self.start,
+            end=self.end,
+            reason=reason,
+            title=self.title,
+        )
         async with self.lock:
             self.closed = True
-            await self._push(
-                format_failure(
-                    index=self.index,
-                    total=self.total,
-                    channel=self.channel,
-                    start=self.start,
-                    end=self.end,
-                    reason=reason,
-                    title=self.title,
-                )
-            )
+            decision = self.gate.claim(time.monotonic(), self.message_id, body)
+            delivered = decision == "same"
+            if decision == "send":
+                delivered = await self._send_edit(body)
+        if not delivered:
+            await self._notify(body)
 
     async def close(self) -> None:
         async with self.lock:
             self.closed = True
             try:
                 await self.bot.delete_message(self.chat_id, self.message_id)
+            except TelegramRetryAfter as exc:
+                self.gate.block(time.monotonic(), float(exc.retry_after))
             except Exception:
                 logger.warning("status delete failed", exc_info=True)
-                label = self.title or f"{self.channel} {self.start}–{self.end}"
-                await self._push(f"✅ {html.escape(label)}")
 
     def _body(self) -> str:
         return format_status(
@@ -216,7 +219,12 @@ class ClipStatus:
             detail=self.detail,
         )
 
-    async def _push(self, body: str) -> None:
+    async def _publish(self, body: str) -> None:
+        if self.gate.claim(time.monotonic(), self.message_id, body) != "send":
+            return
+        await self._send_edit(body)
+
+    async def _send_edit(self, body: str) -> bool:
         try:
             await self.bot.edit_message_text(
                 body,
@@ -224,10 +232,37 @@ class ClipStatus:
                 message_id=self.message_id,
                 parse_mode="HTML",
             )
+        except TelegramRetryAfter as exc:
+            self.gate.rollback(self.message_id)
+            self.gate.block(time.monotonic(), float(exc.retry_after))
+            logger.warning("status edit paused for %s s", exc.retry_after)
+            return False
         except Exception as exc:
+            self.gate.rollback(self.message_id)
             if "not modified" in str(exc).lower():
-                return
+                self.gate.sent[self.message_id] = body
+                return True
             logger.warning("status edit failed: %s", exc)
+            return False
+        self.gate.commit(self.message_id)
+        return True
+
+    async def _notify(self, body: str) -> None:
+        try:
+            await self.bot.send_message(self.chat_id, body, parse_mode="HTML")
+        except TelegramRetryAfter as exc:
+            self.gate.block(time.monotonic(), float(exc.retry_after))
+            task = asyncio.create_task(self._notify_later(body, float(exc.retry_after)))
+            self.gate.track(task)
+        except Exception:
+            logger.exception("failed to report status")
+
+    async def _notify_later(self, body: str, delay: float) -> None:
+        await asyncio.sleep(max(0.0, delay))
+        try:
+            await self.bot.send_message(self.chat_id, body, parse_mode="HTML")
+        except Exception:
+            logger.exception("failed to report status")
 
 
 def _moment_keyboard(total: int, page: int, selected: set[int]) -> InlineKeyboardMarkup:
@@ -287,6 +322,7 @@ class BotApp:
         self.clips = ClipStore(settings.youtube_index_path, settings.youtube_clips_dir)
         self.queue = JobQueue()
         self._yt_busy: set[int] = set()
+        self._edit_gates: dict[int, ChatEditGate] = {}
         self.router.message.register(self.on_start, CommandStart())
         self.router.message.register(self.on_cancel, Command("cancel"))
         self.router.message.register(self.on_youtube, Command("youtube"))
@@ -298,6 +334,13 @@ class BotApp:
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
         self.router.callback_query.register(self.on_youtube_button, F.data.startswith("yt:"))
+
+    def _edit_gate(self, chat_id: int) -> ChatEditGate:
+        gate = self._edit_gates.get(chat_id)
+        if gate is None:
+            gate = ChatEditGate()
+            self._edit_gates[chat_id] = gate
+        return gate
 
     def _session(self, user_id: int) -> Session:
         session = self.sessions.get(user_id)
@@ -826,6 +869,7 @@ class BotApp:
             stages=stages,
             percent_keys=percent_keys,
             stage=stage,
+            gate=self._edit_gate(chat_id),
         )
 
     async def _preview_guess(self, source: Path, work: Path) -> tuple[Path, Crop | None, str | None]:
@@ -1295,6 +1339,6 @@ class BotApp:
 
     async def _fail(self, chat_id: int, exc: BaseException) -> None:
         try:
-            await self.bot.send_message(chat_id, text.error_text(public_error(exc)))
+            await self.bot.send_message(chat_id, f"❌ {html.escape(public_error(exc))}")
         except Exception:
             logger.exception("failed to report error")
