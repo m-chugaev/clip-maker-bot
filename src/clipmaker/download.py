@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -19,6 +21,11 @@ VIDEO_FORMAT = "bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba/b[height
 AUDIO_FORMAT = "Audio_Only/worstaudio/bestaudio"
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".aac", ".wav"}
 PROGRESS_TEMPLATE = "download:%(progress._percent_str)s"
+STALL_TIMEOUT = 120.0
+
+
+def section_timeout(seconds: float) -> float:
+    return max(300.0, 20.0 * max(0.0, seconds))
 
 
 @dataclass(frozen=True)
@@ -187,61 +194,85 @@ def parse_metadata(text: str) -> VodMeta:
     return VodMeta(video_id=video_id, duration=duration, channel=login.lower(), height=height)
 
 
+def _stop_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
 def run_yt_dlp(
     cmd: list[str],
     timeout: float,
     on_progress: Callable[[float], None] | None = None,
+    stall_timeout: float = STALL_TIMEOUT,
 ) -> str:
-    if on_progress is None:
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise ClipError("таймаут скачивания") from exc
-        if proc.returncode != 0:
-            detail = yt_dlp_error_line(proc.stderr, proc.stdout)
-            logger.warning("yt-dlp failed: %s", (proc.stderr or "")[-2000:])
-            raise ClipError(detail)
-        return proc.stdout
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
     stdout_parts: list[str] = []
-
-    def _read_stdout() -> None:
-        if process.stdout is None:
-            return
-        for line in process.stdout:
-            stdout_parts.append(line)
-            percent = parse_ytdlp_percent(line)
-            if percent is None or on_progress is None:
-                continue
-            try:
-                on_progress(percent)
-            except Exception:
-                logger.exception("yt-dlp progress")
-
-    reader = threading.Thread(target=_read_stdout)
-    reader.start()
     stderr_parts: list[str] = []
-    deadline = time.monotonic() + timeout
-    assert process.stderr is not None
+    activity = time.monotonic()
+    started = activity
+
+    def _consume(stream, sink: list[str]) -> None:
+        nonlocal activity
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                activity = time.monotonic()
+                sink.append(line)
+                if on_progress is None:
+                    continue
+                percent = parse_ytdlp_percent(line)
+                if percent is None:
+                    continue
+                try:
+                    on_progress(percent)
+                except Exception:
+                    logger.exception("yt-dlp progress")
+        except Exception:
+            logger.debug("yt-dlp read ended", exc_info=True)
+
+    readers = [
+        threading.Thread(target=_consume, args=(process.stdout, stdout_parts), daemon=True),
+        threading.Thread(target=_consume, args=(process.stderr, stderr_parts), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    code = 1
     try:
-        for line in process.stderr:
-            stderr_parts.append(line)
-            if time.monotonic() > deadline:
-                process.kill()
-                raise ClipError("таймаут скачивания")
-            percent = parse_ytdlp_percent(line)
-            if percent is None:
-                continue
+        while True:
             try:
-                on_progress(percent)
-            except Exception:
-                logger.exception("yt-dlp progress")
-        code = process.wait(timeout=30)
-    except subprocess.TimeoutExpired as exc:
-        process.kill()
-        raise ClipError("таймаут скачивания") from exc
+                code = process.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                if now - started > timeout or now - activity > stall_timeout:
+                    timed_out = True
+                    _stop_process(process)
+                    break
     finally:
-        reader.join(timeout=5)
+        if process.poll() is None:
+            _stop_process(process)
+        for reader in readers:
+            reader.join(timeout=2)
+    if timed_out:
+        raise ClipError("таймаут скачивания")
     stdout = "".join(stdout_parts)
     stderr = "".join(stderr_parts)
     if code != 0:
@@ -304,7 +335,12 @@ def download_section(
         ffmpeg=ffmpeg,
         progress=on_progress is not None,
     )
-    run_yt_dlp(cmd, timeout=900, on_progress=on_progress)
+    run_yt_dlp(
+        cmd,
+        timeout=section_timeout(end - start),
+        on_progress=on_progress,
+        stall_timeout=STALL_TIMEOUT,
+    )
     path = newest_media(directory)
     if audio_only:
         return SectionDownload(path, padded_start, padded_end, 0.0, end - start)

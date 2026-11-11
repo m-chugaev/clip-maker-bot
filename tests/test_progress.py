@@ -1,5 +1,6 @@
 from clipmaker.download import PROGRESS_TEMPLATE, section_download_command
 from clipmaker.progress import (
+    ChatEditGate,
     EditThrottle,
     clip_percent,
     format_failure,
@@ -112,6 +113,21 @@ def test_failure_line_is_short():
         reason="ffmpeg could not be found",
     )
     assert body == "Клип 1/1 · a&amp;b · 0:01–0:08\n❌ ffmpeg could not be found"
+
+
+def test_chat_edit_gate_is_shared_and_honors_retry_after():
+    gate = ChatEditGate(5)
+    assert gate.claim(0, 1, "a") == "send"
+    assert gate.claim(1, 2, "b") == "wait"
+    assert gate.claim(1, 1, "a") == "wait"
+    gate.commit(1)
+    assert gate.claim(4.9, 1, "a") == "same"
+    assert gate.claim(5, 2, "b") == "send"
+    gate.block(5, 325)
+    assert gate.claim(6, 1, "c") == "blocked"
+    assert gate.claim(330, 1, "c") == "send"
+    gate.block(100, 10)
+    assert gate.blocked_until == 330
 
 
 def test_edit_throttle_spaces_updates():
