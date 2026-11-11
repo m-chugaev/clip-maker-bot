@@ -57,6 +57,22 @@ from clipmaker.timeparse import (
     split_request,
 )
 from clipmaker.webcam import detect_webcam, load_frames, model_path, save_preview
+from clipmaker.youtube import (
+    YOUTUBE_STAGES,
+    ClipStore,
+    YoutubeDraft,
+    accept_title,
+    apply_callback,
+    ask_button,
+    confirm_buttons,
+    connected,
+    load_credentials,
+    parse_youtube_callback,
+    shorts_link,
+    studio_link,
+    upload_video,
+    youtube_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +95,8 @@ class Session:
     selected: set[int] = field(default_factory=set)
     list_message_id: int | None = None
     proposal: Crop | None = None
+    yt_message_id: int | None = None
+    yt_title: str = ""
     touched: float = field(default_factory=time.time)
 
 
@@ -220,6 +238,20 @@ def _moment_keyboard(total: int, page: int, selected: set[int]) -> InlineKeyboar
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _yt_ask_keyboard() -> InlineKeyboardMarkup:
+    label, data = ask_button()
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=data)]])
+
+
+def _yt_confirm_keyboard(message_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=data)]
+            for label, data in confirm_buttons(message_id)
+        ]
+    )
+
+
 def _crop_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -252,9 +284,12 @@ class BotApp:
         self.sessions: dict[int, Session] = {}
         self.presets = PresetStore(settings.presets_path)
         self.prefs = UserPrefs(settings.prefs_path)
+        self.clips = ClipStore(settings.youtube_index_path, settings.youtube_clips_dir)
         self.queue = JobQueue()
+        self._yt_busy: set[int] = set()
         self.router.message.register(self.on_start, CommandStart())
         self.router.message.register(self.on_cancel, Command("cancel"))
+        self.router.message.register(self.on_youtube, Command("youtube"))
         self.router.message.register(self.on_crop, Command("crop"))
         self.router.message.register(self.on_nocam, Command("nocam"))
         self.router.message.register(self.on_presets, Command("presets"))
@@ -262,6 +297,7 @@ class BotApp:
         self.router.message.register(self.on_text, F.text)
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
+        self.router.callback_query.register(self.on_youtube_button, F.data.startswith("yt:"))
 
     def _session(self, user_id: int) -> Session:
         session = self.sessions.get(user_id)
@@ -288,6 +324,20 @@ class BotApp:
             return
         await message.answer(text.HELP)
 
+    async def on_youtube(self, message: Message) -> None:
+        if not await self._allowed(message):
+            return
+        if not self._youtube_configured():
+            await message.answer(text.YT_NOT_CONFIGURED)
+            return
+        if connected(self.settings.youtube_token_path):
+            await message.answer(text.YT_CONNECTED)
+            return
+        await message.answer(text.YT_NO_LOGIN)
+
+    def _youtube_configured(self) -> bool:
+        return self.settings.youtube_client_secrets.is_file()
+
     async def on_cancel(self, message: Message) -> None:
         if not await self._allowed(message):
             return
@@ -300,6 +350,8 @@ class BotApp:
         session.selected = set()
         session.list_message_id = None
         session.proposal = None
+        session.yt_message_id = None
+        session.yt_title = ""
         await message.answer(text.CANCELLED)
 
     async def on_presets(self, message: Message) -> None:
@@ -377,6 +429,19 @@ class BotApp:
             return
         session = self._session(message.from_user.id)
         body = message.text or ""
+        if session.awaiting == "yt-title":
+            try:
+                title = accept_title(body)
+            except ValueError:
+                await message.answer(text.YT_EMPTY)
+                return
+            session.yt_title = title
+            session.awaiting = None
+            if session.yt_message_id is None:
+                await message.answer(text.STALE)
+                return
+            await message.answer(title, reply_markup=_yt_confirm_keyboard(session.yt_message_id))
+            return
         if session.awaiting == "crop":
             try:
                 x, y, w, h = parse_crop_spec(body)
@@ -816,7 +881,8 @@ class BotApp:
                 await status.edit("upload", None)
                 await status.close()
             caption = f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}"
-            await self.bot.send_video(
+            markup = _yt_ask_keyboard() if self._youtube_configured() else None
+            sent = await self.bot.send_video(
                 chat_id,
                 FSInputFile(path),
                 caption=caption,
@@ -824,7 +890,26 @@ class BotApp:
                 height=1920,
                 supports_streaming=True,
                 duration=max(1, int(round(spec.end - spec.start))),
+                reply_markup=markup,
             )
+            if markup is not None:
+                try:
+                    self.clips.remember(
+                        sent.message_id,
+                        path,
+                        spec.channel,
+                        spec.start,
+                        spec.end,
+                        spec.vod_id,
+                    )
+                except OSError:
+                    logger.exception("keep clip failed")
+                    with contextlib.suppress(Exception):
+                        await self.bot.edit_message_reply_markup(
+                            chat_id=chat_id,
+                            message_id=sent.message_id,
+                            reply_markup=None,
+                        )
         except Exception as exc:
             logger.exception("render failed")
             error = exc
@@ -1050,6 +1135,163 @@ class BotApp:
         session.list_message_id = None
         session.awaiting = "pick"
         await self._show_moments(chat_id, session)
+
+    async def on_youtube_button(self, query: CallbackQuery) -> None:
+        user = query.from_user
+        if user is None or user.id not in self.settings.allowed_user_ids:
+            await query.answer()
+            return
+        message = query.message
+        if message is None:
+            await query.answer()
+            return
+        action = parse_youtube_callback(query.data or "", message.message_id)
+        if action is None:
+            await query.answer()
+            return
+        if action.kind == "go" and action.message_id in self._yt_busy:
+            await query.answer(text.YT_BUSY)
+            return
+        session = self._session(user.id)
+        clip = self.clips.get(action.message_id)
+        draft = YoutubeDraft(session.yt_message_id, session.yt_title, session.awaiting == "yt-title")
+        next_draft, event, payload = apply_callback(action, draft, clip)
+        await query.answer()
+        if event == "missing":
+            await message.answer(text.YT_MISSING)
+            return
+        if event == "stale":
+            await message.answer(text.STALE)
+            return
+        if event == "rename":
+            session.yt_message_id = next_draft.message_id
+            session.yt_title = next_draft.title
+            session.awaiting = "yt-title"
+            await message.answer(text.YT_NEED_TITLE)
+            return
+        if event == "cancel":
+            session.yt_message_id = None
+            session.yt_title = ""
+            if session.awaiting == "yt-title":
+                session.awaiting = None
+            await message.answer(text.CANCELLED)
+            return
+        if event == "prompt" and next_draft.message_id is not None:
+            session.yt_message_id = next_draft.message_id
+            session.yt_title = next_draft.title
+            if session.awaiting == "yt-title":
+                session.awaiting = None
+            await message.answer(payload, reply_markup=_yt_confirm_keyboard(next_draft.message_id))
+            return
+        if event != "upload" or clip is None:
+            await message.answer(text.STALE)
+            return
+        session.yt_message_id = None
+        session.yt_title = ""
+        if session.awaiting == "yt-title":
+            session.awaiting = None
+        message_id = action.message_id
+        self._yt_busy.add(message_id)
+        status = await self._open_status(
+            message.chat.id,
+            1,
+            1,
+            clip.channel,
+            clip.start,
+            clip.end,
+            title="YouTube",
+            stages=YOUTUBE_STAGES,
+            percent_keys=frozenset({"upload"}),
+            stage="queue",
+        )
+        if status is not None:
+            status.task = asyncio.create_task(status.clock())
+        path = Path(clip.path)
+        title = payload
+        chat_id = message.chat.id
+
+        async def job() -> None:
+            await self._job_youtube(chat_id, message_id, path, title, status)
+
+        try:
+            await self.queue.submit(lambda: job())
+        except Exception:
+            self._yt_busy.discard(message_id)
+            if status is not None and status.task is not None:
+                status.task.cancel()
+            raise
+
+    async def _job_youtube(
+        self,
+        chat_id: int,
+        message_id: int,
+        path: Path,
+        title: str,
+        status: ClipStatus | None,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+
+        def on_progress(percent: float) -> None:
+            if status is None:
+                return
+            future = asyncio.run_coroutine_threadsafe(status.edit("upload", percent), loop)
+
+            def _done(item: asyncio.Future) -> None:
+                if item.cancelled():
+                    return
+                exc = item.exception()
+                if exc is not None:
+                    logger.warning("status: %s", exc)
+
+            future.add_done_callback(_done)
+
+        error: BaseException | None = None
+        video_id = ""
+        try:
+            if status is not None:
+                await status.edit("upload", 0, force=True)
+            if not path.is_file():
+                raise ClipError(text.YT_MISSING)
+            credentials = await asyncio.to_thread(load_credentials, self.settings.youtube_token_path)
+            video_id = await asyncio.to_thread(
+                upload_video,
+                path,
+                title,
+                self.settings.youtube_privacy,
+                credentials,
+                on_progress,
+            )
+        except Exception as exc:
+            logger.exception("youtube upload failed")
+            error = exc
+        try:
+            if error is None:
+                if status is not None:
+                    await status.close()
+                await self.bot.send_message(
+                    chat_id,
+                    f"{shorts_link(video_id)}\n{studio_link(video_id)}",
+                    disable_web_page_preview=True,
+                )
+                self.clips.forget(message_id)
+                with contextlib.suppress(Exception):
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=None,
+                    )
+            elif status is not None and not status.closed:
+                await status.fail(youtube_error(error))
+            else:
+                await self.bot.send_message(chat_id, f"❌ {youtube_error(error)}")
+        except Exception:
+            logger.exception("failed to report youtube result")
+        finally:
+            if status is not None and status.task is not None:
+                status.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await status.task
+            self._yt_busy.discard(message_id)
 
     async def _fail(self, chat_id: int, exc: BaseException) -> None:
         try:
