@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import html
 import logging
+import math
 import shutil
 import tempfile
 import time
@@ -18,7 +19,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from clipmaker import text
-from clipmaker.chat import load_chat
+from clipmaker.chat import download_chat
 from clipmaker.clips import download_clips
 from clipmaker.config import Settings
 from clipmaker.download import download_section, fetch_metadata
@@ -27,26 +28,33 @@ from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
 from clipmaker.pipeline import ClipSpec, run_clip
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
-from clipmaker.progress import EditThrottle, clip_percent, format_failure, format_status
+from clipmaker.progress import EditThrottle, format_failure, format_status
 from clipmaker.queue import JobQueue
 from clipmaker.suggest import (
     PAGE_SIZE,
     SUGGEST_STAGES,
     Moment,
     adjust_index,
+    chat_progress,
     format_moments,
+    gather_moments,
     moment_buttons,
     parse_adjust,
+    read_segment_cache,
+    segment_cache_path,
+    segment_spans,
     shift_moment,
-    suggest_moments,
+    write_segment_cache,
 )
 from clipmaker.timeparse import (
     ParsedMessage,
     TimeRange,
+    clamp_ranges,
     format_hms,
     parse_crop_spec,
     parse_message,
     split_crop_args,
+    split_request,
 )
 from clipmaker.webcam import detect_webcam, load_frames, model_path, save_preview
 
@@ -105,22 +113,34 @@ class ClipStatus:
         self.started = time.monotonic()
         self.stage = stage
         self.percent: float | None = None
+        self.detail: str | None = None
         self.closed = False
         self.throttle = EditThrottle(2.5)
         self.lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
 
-    async def edit(self, stage: str, percent: float | None = None) -> None:
+    async def edit(
+        self,
+        stage: str,
+        percent: float | None = None,
+        detail: str | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
         async with self.lock:
             if self.closed:
                 return
             changed = stage != self.stage
             self.stage = stage
+            if detail is not None:
+                self.detail = detail
+            elif changed:
+                self.detail = None
             if percent is not None:
                 self.percent = percent
             elif changed:
                 self.percent = None
-            if not self.throttle.allow(time.monotonic(), force=changed):
+            if not self.throttle.allow(time.monotonic(), force=changed or force):
                 return
             await self._push(self._body())
 
@@ -175,6 +195,7 @@ class ClipStatus:
             title=self.title,
             stages=self.stages,
             percent_keys=self.percent_keys,
+            detail=self.detail,
         )
 
     async def _push(self, body: str) -> None:
@@ -570,11 +591,27 @@ class BotApp:
             if not session.ranges:
                 await self._job_propose(user_id, chat_id, generation)
                 return
+            clamped = self._prepare_ranges(session)
+            clips, windows = split_request(clamped, self.settings.max_clip_seconds)
+            if windows:
+                await self._job_propose(user_id, chat_id, generation, windows)
+                return
+            session.ranges = clips
             self._validate_ranges(session)
             await self._dispatch_ranges(user_id, chat_id, generation)
         except Exception as exc:
             logger.exception("request failed")
             await self._fail(chat_id, exc)
+
+    def _prepare_ranges(self, session: Session) -> tuple[TimeRange, ...]:
+        try:
+            clamped = clamp_ranges(session.ranges, session.vod_duration)
+        except ValueError as exc:
+            raise ClipError("диапазон за концом VOD") from exc
+        for item in clamped:
+            if item.duration < 0.4:
+                raise ClipError("слишком короткий фрагмент")
+        return clamped
 
     def _validate_ranges(self, session: Session) -> None:
         for item in session.ranges:
@@ -845,15 +882,18 @@ class BotApp:
         )
         session.list_message_id = sent.message_id
 
-    async def _job_propose(self, user_id: int, chat_id: int, generation: int) -> None:
+    async def _job_propose(
+        self,
+        user_id: int,
+        chat_id: int,
+        generation: int,
+        windows: tuple[TimeRange, ...] | None = None,
+    ) -> None:
         session = self.sessions[user_id]
-        if session.vod_duration > self.settings.analyze_max_seconds:
-            hours = max(1, int(self.settings.analyze_max_seconds // 3600))
-            await self.bot.send_message(chat_id, text.too_long_vod(hours))
-            return
         vod_id = session.vod_id or ""
         duration = session.vod_duration
         channel = session.channel or ""
+        window_pairs = None if not windows else [(item.start, item.end) for item in windows]
         title = f"{channel} · моменты" if channel else "моменты"
         status = await self._open_status(
             chat_id,
@@ -871,10 +911,15 @@ class BotApp:
             status.task = asyncio.create_task(status.clock())
         loop = asyncio.get_running_loop()
 
-        def report(stage: str, percent: float | None = None) -> None:
+        def report(
+            stage: str,
+            percent: float | None = None,
+            detail: str | None = None,
+            force: bool = False,
+        ) -> None:
             if status is None:
                 return
-            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent), loop)
+            future = asyncio.run_coroutine_threadsafe(status.edit(stage, percent, detail, force=force), loop)
 
             def _done(item: asyncio.Future) -> None:
                 if item.cancelled():
@@ -886,34 +931,87 @@ class BotApp:
             future.add_done_callback(_done)
 
         def collect() -> tuple[list[Moment], bool]:
+            spans = segment_spans(duration, window_pairs)
+            cached = [
+                span
+                for span in spans
+                if read_segment_cache(segment_cache_path(self.settings.data_dir, vod_id, span[0], span[1]), vod_id, span[0], span[1])
+                is not None
+            ]
+            clips: list = []
             clips_failed = False
-            chat_failed = False
-            clips = []
-            messages = []
-            report("clips", None)
-            try:
-                clips = download_clips(vod_id, on_page=lambda _page: report("clips", None))
-            except Exception:
-                logger.warning("viewer clips failed", exc_info=True)
-                clips_failed = True
-            report("chat", 0)
-            last_report = 0.0
+            if len(cached) < len(spans):
+                report("clips", None)
+                try:
+                    clips = download_clips(vod_id, on_page=lambda _page: report("clips", None))
+                except Exception:
+                    logger.warning("viewer clips failed", exc_info=True)
+                    clips_failed = True
+            chat_ok = False
+            failed_spans: set[tuple[float, float]] = set()
+            span_index = {span: index for index, span in enumerate(spans, start=1)}
 
-            def on_offset(offset: int) -> None:
-                nonlocal last_report
-                now = time.monotonic()
-                if now - last_report < 2 and offset < duration:
+            def fetch_messages(start: float, end: float) -> list:
+                nonlocal chat_ok
+                index = span_index[(start, end)]
+                report("chat", detail=chat_progress(start, duration, index, len(spans)), force=True)
+                last_report = 0.0
+
+                def on_offset(offset: int) -> None:
+                    nonlocal last_report
+                    now = time.monotonic()
+                    if now - last_report < 2 and offset < end:
+                        return
+                    last_report = now
+                    report("chat", detail=chat_progress(min(offset, end), duration, index, len(spans)))
+
+                try:
+                    messages = download_chat(
+                        vod_id,
+                        int(start),
+                        max(int(start) + 1, math.ceil(end)),
+                        on_offset=on_offset,
+                    )
+                except Exception:
+                    logger.warning("chat segment failed", exc_info=True)
+                    failed_spans.add((start, end))
+                    return []
+                chat_ok = True
+                return messages
+
+            def cache_get(start: float, end: float) -> list[Moment] | None:
+                return read_segment_cache(
+                    segment_cache_path(self.settings.data_dir, vod_id, start, end),
+                    vod_id,
+                    start,
+                    end,
+                )
+
+            def cache_put(start: float, end: float, found: list[Moment]) -> None:
+                if (start, end) in failed_spans and not found:
                     return
-                last_report = now
-                report("chat", clip_percent(offset, duration))
+                try:
+                    write_segment_cache(
+                        segment_cache_path(self.settings.data_dir, vod_id, start, end),
+                        vod_id,
+                        start,
+                        end,
+                        found,
+                    )
+                except OSError:
+                    logger.warning("segment cache write failed", exc_info=True)
 
-            try:
-                messages = load_chat(vod_id, duration, self.settings.data_dir, on_offset=on_offset)
-            except Exception:
-                logger.warning("chat download failed", exc_info=True)
-                chat_failed = True
+            moments = gather_moments(
+                duration,
+                spans,
+                clips,
+                fetch_messages,
+                cache_get=cache_get,
+                cache_put=cache_put,
+            )
             report("rank", None)
-            return suggest_moments(clips, messages, duration), clips_failed and chat_failed
+            failed = bool(spans) and clips_failed and not chat_ok and len(cached) == 0
+            return moments, failed
 
         try:
             moments, failed = await asyncio.to_thread(collect)

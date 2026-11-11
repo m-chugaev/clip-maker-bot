@@ -72,6 +72,24 @@ def test_status_accepts_a_custom_title_and_stages():
     assert lines[1] == "✅ 📎 клипы зрителей"
     assert lines[2] == "<b>💬 чат ▓▓▓▓░░░░ 45%</b>"
     assert lines[3] == "🔥 отбор"
+    chat = format_status(
+        index=1,
+        total=1,
+        channel="kate",
+        start="0:00",
+        end="10:35:00",
+        elapsed=9,
+        stage="chat",
+        title="kate · моменты",
+        stages=(
+            ("clips", "📎 клипы зрителей"),
+            ("chat", "💬 чат"),
+            ("rank", "🔥 отбор"),
+        ),
+        detail="4:12:00 / 10:35:00",
+    )
+    assert "<b>💬 чат: 4:12:00 / 10:35:00</b>" in chat
+    assert "▓" not in chat
     failed = format_failure(
         index=1,
         total=1,

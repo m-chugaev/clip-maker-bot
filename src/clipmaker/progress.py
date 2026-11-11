@@ -62,6 +62,7 @@ def format_status(
     title: str | None = None,
     stages: tuple[tuple[str, str], ...] | None = None,
     percent_keys: frozenset[str] | None = None,
+    detail: str | None = None,
 ) -> str:
     board = stages or STAGES
     current = {key: position for position, (key, _label) in enumerate(board)}.get(stage, 0)
@@ -75,7 +76,9 @@ def format_status(
     lines = [header]
     for position, (key, label) in enumerate(board):
         extra = ""
-        if key == stage and percent is not None and key in bars:
+        if key == stage and detail:
+            extra = ": " + html.escape(detail)
+        elif key == stage and percent is not None and key in bars:
             extra = " " + progress_bar(percent)
         if position < current:
             lines.append(f"✅ {label}")

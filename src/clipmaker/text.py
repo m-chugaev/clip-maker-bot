@@ -1,7 +1,7 @@
 ACCESS = "нет доступа"
 NEED_URL = "сначала ссылка на VOD"
 BAD_URL = "не понял ссылку. нужна twitch.tv/videos/<id>"
-BAD_RANGE = "не понял диапазон. пример: 1:23:10-1:24:00"
+BAD_RANGE = "не понял диапазон. пример: 1:23:10-1:24:00 или 8-13"
 BAD_CROP = "не понял кроп. пример: 0 314 397 223"
 NO_ACTIVE = "нет активного запроса"
 CANCELLED = "отменено"
@@ -17,6 +17,7 @@ BAD_MOMENT = "нет такого номера"
 HELP = (
     "twitch.tv/videos/<id> 1:23:10-1:24:00\n"
     "без диапазона — моменты, кнопки 1–10\n"
+    "8-13 — поиск, это часы\n"
     "3 -10 +20 — подвинуть момент\n"
     "кроп: x y w h\n"
     "/nocam — без вебки\n"
@@ -33,10 +34,6 @@ def crop_prompt(channel: str, width: int, height: int, guess: str | None = None)
 
 def crop_saved(channel: str, x: int, y: int, w: int, h: int) -> str:
     return f"кроп {channel}: {x},{y} {w}×{h}"
-
-
-def too_long_vod(hours: int) -> str:
-    return f"VOD длиннее {hours} ч. пришли диапазон"
 
 
 def error_text(detail: str) -> str:
