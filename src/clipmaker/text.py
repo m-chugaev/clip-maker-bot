@@ -14,6 +14,13 @@ PICK = "выбери момент"
 NONE_SELECTED = "ничего не выбрано"
 NO_MORE = "больше нет"
 BAD_MOMENT = "нет такого номера"
+YT_EMPTY = "пустое название"
+YT_MISSING = "файла уже нет"
+YT_NOT_CONFIGURED = "YouTube не настроен"
+YT_CONNECTED = "YouTube подключён"
+YT_NO_LOGIN = "входа нет. запусти scripts/youtube_auth.py"
+YT_BUSY = "уже грузится"
+YT_NEED_TITLE = "напиши название"
 HELP = (
     "twitch.tv/videos/<id> 1:23:10-1:24:00\n"
     "без диапазона — моменты, кнопки 1–10\n"
@@ -21,7 +28,8 @@ HELP = (
     "3 -10 +20 — подвинуть момент\n"
     "кроп: x y w h\n"
     "/nocam — без вебки\n"
-    "+оверлей / -оверлей"
+    "+оверлей / -оверлей\n"
+    "/youtube — вход"
 )
 
 

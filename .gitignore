@@ -8,6 +8,8 @@ __pycache__/
 dist/
 build/
 data/
+data/youtube_client_secret.json
+data/youtube_token.json
 tmp/
 assets/fonts/*.ttf
 assets/models/*.onnx

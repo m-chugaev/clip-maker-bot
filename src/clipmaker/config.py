@@ -22,6 +22,7 @@ X264_PRESETS = {
 }
 DEFAULT_TELEGRAM_BYTES = 48 * 1024 * 1024
 LOCAL_API_BYTES = 1900 * 1024 * 1024
+YOUTUBE_PRIVACY = {"private", "unlisted", "public"}
 
 
 def parse_env_file(text: str) -> dict[str, str]:
@@ -153,6 +154,11 @@ class Settings:
     video_preset: str
     max_candidates: int
     analyze_max_seconds: float
+    youtube_client_secrets: Path
+    youtube_token_path: Path
+    youtube_privacy: str
+    youtube_clips_dir: Path
+    youtube_index_path: Path
 
     @property
     def uses_local_api(self) -> bool:
@@ -195,6 +201,12 @@ def load_settings(
     preset = (data.get("VIDEO_PRESET") or "slow").strip().lower() or "slow"
     if preset not in X264_PRESETS:
         raise ConfigError("VIDEO_PRESET")
+    privacy = (data.get("YOUTUBE_PRIVACY") or "private").strip().lower() or "private"
+    if privacy not in YOUTUBE_PRIVACY:
+        raise ConfigError("YOUTUBE_PRIVACY")
+    secrets = data_dir / "youtube_client_secret.json"
+    if (data.get("YOUTUBE_CLIENT_SECRETS") or "").strip():
+        secrets = Path(data["YOUTUBE_CLIENT_SECRETS"]).expanduser()
     language = (data.get("WHISPER_LANGUAGE") or "en").strip() or "en"
     return Settings(
         bot_token=token,
@@ -226,6 +238,11 @@ def load_settings(
         video_preset=preset,
         max_candidates=_int_value(data, "MAX_CANDIDATES", 6, 1, 12),
         analyze_max_seconds=_float_value(data, "ANALYZE_MAX_SECONDS", 10 * 3600, 60, 24 * 3600),
+        youtube_client_secrets=secrets,
+        youtube_token_path=data_dir / "youtube_token.json",
+        youtube_privacy=privacy,
+        youtube_clips_dir=data_dir / "clips",
+        youtube_index_path=data_dir / "youtube_clips.json",
     )
 
 

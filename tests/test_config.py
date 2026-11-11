@@ -76,6 +76,21 @@ def test_explicit_byte_limit_wins(tmp_path: Path):
     assert settings.telegram_max_bytes == 10_000_000
 
 
+def test_youtube_privacy_default_and_path(tmp_path: Path):
+    settings = load_settings({"BOT_TOKEN": "t"}, root=tmp_path)
+    assert settings.youtube_privacy == "private"
+    assert settings.youtube_client_secrets == tmp_path / "data" / "youtube_client_secret.json"
+    assert settings.youtube_token_path == tmp_path / "data" / "youtube_token.json"
+    custom = load_settings(
+        {"BOT_TOKEN": "t", "YOUTUBE_CLIENT_SECRETS": "secrets/client.json", "YOUTUBE_PRIVACY": "unlisted"},
+        root=tmp_path,
+    )
+    assert custom.youtube_privacy == "unlisted"
+    assert custom.youtube_client_secrets == Path("secrets/client.json")
+    with pytest.raises(ConfigError):
+        load_settings({"BOT_TOKEN": "t", "YOUTUBE_PRIVACY": "friends"}, root=tmp_path)
+
+
 def test_missing_token(tmp_path: Path):
     with pytest.raises(ConfigError):
         load_settings({"BOT_TOKEN": ""}, root=tmp_path)

@@ -166,6 +166,8 @@ SECTION_PAD_SECONDS=2
 VIDEO_CRF=18
 VIDEO_PRESET=slow
 MAX_CANDIDATES=6
+YOUTUBE_CLIENT_SECRETS=
+YOUTUBE_PRIVACY=private
 ```
 
 Секреты только в `.env`. В git его нет.
@@ -183,6 +185,22 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ```bash
 .venv/bin/python scripts/e2e_render.py
 ```
+
+## YouTube
+
+Кнопка «📤 На YouTube» появляется под готовым роликом, только если лежит файл клиента OAuth. Пока его нет, кнопки нет. Загрузка идёт в ту же очередь, что и рендер. Статус — одно сообщение с процентом, после успеха оно удаляется. В чат приходят ссылка на Shorts и ссылка на правку в YouTube Studio.
+
+Ролик лежит в `data/clips/` до успешной загрузки. Если файла уже нет, бот так и напишет. `YOUTUBE_PRIVACY` по умолчанию `private`. `public` имеет смысл только после проверки приложения Google.
+
+Один раз на Mac mini:
+
+1. [Google Cloud Console](https://console.cloud.google.com/): проект, включить **YouTube Data API v3**.
+2. OAuth consent screen: External, себя в Test users.
+3. Credentials → OAuth client ID → **Desktop app**. Скачать JSON в `data/youtube_client_secret.json`.
+4. `uv run python scripts/youtube_auth.py` — откроется браузер, scope `youtube.upload`. Токен пишется в `data/youtube_token.json` (права `600`).
+5. В боте `/youtube` должен ответить «YouTube подключён».
+
+Оба JSON в `data/` и в git не попадают. Пока приложение в тесте и не прошло аудит Google, ролики остаются приватными.
 
 ## Ограничения
 
