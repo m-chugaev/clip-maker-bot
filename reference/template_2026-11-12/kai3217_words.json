@@ -1,0 +1,357 @@
+[
+  {
+    "start": 0.0,
+    "end": 1.06,
+    "word": "oh"
+  },
+  {
+    "start": 1.06,
+    "end": 1.26,
+    "word": "my"
+  },
+  {
+    "start": 1.26,
+    "end": 1.6,
+    "word": "fucking"
+  },
+  {
+    "start": 1.6,
+    "end": 2.0,
+    "word": "god"
+  },
+  {
+    "start": 2.0,
+    "end": 2.36,
+    "word": "holy"
+  },
+  {
+    "start": 2.36,
+    "end": 2.78,
+    "word": "shit"
+  },
+  {
+    "start": 2.78,
+    "end": 3.66,
+    "word": "fuck"
+  },
+  {
+    "start": 3.66,
+    "end": 5.48,
+    "word": "bullshit"
+  },
+  {
+    "start": 5.48,
+    "end": 6.48,
+    "word": "I"
+  },
+  {
+    "start": 6.48,
+    "end": 6.72,
+    "word": "ain't"
+  },
+  {
+    "start": 6.72,
+    "end": 6.92,
+    "word": "going"
+  },
+  {
+    "start": 6.92,
+    "end": 7.44,
+    "word": "anywhere"
+  },
+  {
+    "start": 7.44,
+    "end": 8.02,
+    "word": "Davey"
+  },
+  {
+    "start": 8.02,
+    "end": 8.24,
+    "word": "until"
+  },
+  {
+    "start": 8.24,
+    "end": 8.5,
+    "word": "some"
+  },
+  {
+    "start": 8.5,
+    "end": 8.72,
+    "word": "more"
+  },
+  {
+    "start": 8.72,
+    "end": 8.92,
+    "word": "these"
+  },
+  {
+    "start": 8.92,
+    "end": 9.2,
+    "word": "guys"
+  },
+  {
+    "start": 9.2,
+    "end": 9.56,
+    "word": "kill"
+  },
+  {
+    "start": 9.56,
+    "end": 9.84,
+    "word": "each"
+  },
+  {
+    "start": 9.84,
+    "end": 10.18,
+    "word": "other"
+  },
+  {
+    "start": 10.18,
+    "end": 10.68,
+    "word": "let's"
+  },
+  {
+    "start": 10.68,
+    "end": 10.76,
+    "word": "go"
+  },
+  {
+    "start": 10.76,
+    "end": 10.86,
+    "word": "let's"
+  },
+  {
+    "start": 10.86,
+    "end": 10.96,
+    "word": "go"
+  },
+  {
+    "start": 10.96,
+    "end": 11.02,
+    "word": "let's"
+  },
+  {
+    "start": 11.02,
+    "end": 11.6,
+    "word": "go"
+  },
+  {
+    "start": 11.6,
+    "end": 11.82,
+    "word": "this"
+  },
+  {
+    "start": 11.82,
+    "end": 11.94,
+    "word": "shit"
+  },
+  {
+    "start": 11.94,
+    "end": 12.04,
+    "word": "is"
+  },
+  {
+    "start": 12.04,
+    "end": 12.14,
+    "word": "a"
+  },
+  {
+    "start": 12.14,
+    "end": 12.28,
+    "word": "movie"
+  },
+  {
+    "start": 12.28,
+    "end": 12.56,
+    "word": "chat"
+  },
+  {
+    "start": 12.56,
+    "end": 15.04,
+    "word": "what"
+  },
+  {
+    "start": 15.04,
+    "end": 15.2,
+    "word": "the"
+  },
+  {
+    "start": 15.2,
+    "end": 15.48,
+    "word": "fuck"
+  },
+  {
+    "start": 15.48,
+    "end": 16.04,
+    "word": "why"
+  },
+  {
+    "start": 16.04,
+    "end": 16.14,
+    "word": "did"
+  },
+  {
+    "start": 16.14,
+    "end": 16.24,
+    "word": "you"
+  },
+  {
+    "start": 16.24,
+    "end": 16.34,
+    "word": "go"
+  },
+  {
+    "start": 16.34,
+    "end": 16.54,
+    "word": "down"
+  },
+  {
+    "start": 16.54,
+    "end": 17.36,
+    "word": "what"
+  },
+  {
+    "start": 17.36,
+    "end": 17.54,
+    "word": "the"
+  },
+  {
+    "start": 17.54,
+    "end": 18.06,
+    "word": "fuck"
+  },
+  {
+    "start": 18.06,
+    "end": 18.52,
+    "word": "did"
+  },
+  {
+    "start": 18.52,
+    "end": 18.62,
+    "word": "you"
+  },
+  {
+    "start": 18.62,
+    "end": 18.72,
+    "word": "go"
+  },
+  {
+    "start": 18.72,
+    "end": 19.04,
+    "word": "down"
+  },
+  {
+    "start": 30.260000000000005,
+    "end": 31.020000000000003,
+    "word": "Oh"
+  },
+  {
+    "start": 31.020000000000003,
+    "end": 31.78,
+    "word": "my"
+  },
+  {
+    "start": 31.78,
+    "end": 32.1,
+    "word": "fucking"
+  },
+  {
+    "start": 32.1,
+    "end": 32.52,
+    "word": "god"
+  },
+  {
+    "start": 32.52,
+    "end": 32.9,
+    "word": "holy"
+  },
+  {
+    "start": 32.9,
+    "end": 33.3,
+    "word": "shit"
+  },
+  {
+    "start": 33.3,
+    "end": 34.42,
+    "word": "what"
+  },
+  {
+    "start": 34.42,
+    "end": 34.56,
+    "word": "is"
+  },
+  {
+    "start": 34.56,
+    "end": 34.72,
+    "word": "this"
+  },
+  {
+    "start": 34.72,
+    "end": 35.2,
+    "word": "RNG"
+  },
+  {
+    "start": 35.2,
+    "end": 36.24,
+    "word": "what"
+  },
+  {
+    "start": 36.24,
+    "end": 36.56,
+    "word": "is"
+  },
+  {
+    "start": 36.56,
+    "end": 36.74,
+    "word": "this"
+  },
+  {
+    "start": 36.74,
+    "end": 37.24,
+    "word": "RNG"
+  },
+  {
+    "start": 37.24,
+    "end": 37.52,
+    "word": "bro"
+  },
+  {
+    "start": 37.52,
+    "end": 38.06,
+    "word": "what"
+  },
+  {
+    "start": 38.06,
+    "end": 38.26,
+    "word": "is"
+  },
+  {
+    "start": 38.26,
+    "end": 38.56,
+    "word": "this"
+  },
+  {
+    "start": 38.56,
+    "end": 38.92,
+    "word": "what"
+  },
+  {
+    "start": 38.92,
+    "end": 40.0,
+    "word": "What"
+  },
+  {
+    "start": 40.0,
+    "end": 40.18,
+    "word": "is"
+  },
+  {
+    "start": 40.18,
+    "end": 40.38,
+    "word": "this"
+  },
+  {
+    "start": 40.38,
+    "end": 41.02,
+    "word": "orangey?"
+  }
+]

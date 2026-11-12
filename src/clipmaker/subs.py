@@ -26,6 +26,9 @@ YELLOW = "{{\\c&H0000FFFF&\\3c&H00000000&}}{word}{{\\c&H00FFFFFF&}}"
 MAX_WORDS = 4
 PHRASE_GAP = 0.45
 LAST_WORD_PAD = 0.15
+HOOK_MARGIN = 816
+HOOK_SECONDS = 3.0
+_LINE_END = {"the", "a", "of"}
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,16 @@ def ass_time(seconds: float) -> str:
 
 
 def clean_word(token: str) -> str:
-    return (token or "").replace("{", "").replace("}", "").replace("\\", "").replace("\n", " ").strip()
+    return (
+        (token or "")
+        .replace("{", "")
+        .replace("}", "")
+        .replace("\\", "")
+        .replace("<", "")
+        .replace(">", "")
+        .replace("\n", " ")
+        .strip()
+    )
 
 
 def _normalize_core(core: str) -> str:
@@ -127,6 +139,23 @@ def chunk_words(
     return chunks
 
 
+def _function_word(token: str) -> bool:
+    return token.strip("\"'.,!?;:”’").casefold() in _LINE_END
+
+
+def split_lines(words: list[str]) -> list[list[str]]:
+    tokens = [word for word in words if word.strip()]
+    lines: list[list[str]] = []
+    index = 0
+    while index < len(tokens):
+        take = min(3, len(tokens) - index)
+        while take > 1 and _function_word(tokens[index + take - 1]) and index + take < len(tokens):
+            take -= 1
+        lines.append(tokens[index : index + take])
+        index += take
+    return lines
+
+
 def _highlight(token: str, active: bool) -> str:
     safe = clean_word(token)
     if not safe:
@@ -137,12 +166,18 @@ def _highlight(token: str, active: bool) -> str:
 
 
 def _line_text(words: list[str], active: int) -> str:
-    parts = []
-    for index, token in enumerate(words):
-        shown = _highlight(token, index == active)
-        if shown:
-            parts.append(shown)
-    return " ".join(parts)
+    rendered: list[str] = []
+    cursor = 0
+    for line in split_lines(words):
+        parts = []
+        for offset, token in enumerate(line):
+            shown = _highlight(token, cursor + offset == active)
+            if shown:
+                parts.append(shown)
+        if parts:
+            rendered.append(" ".join(parts))
+        cursor += len(line)
+    return r"\N".join(rendered)
 
 
 def render_ass(title: str, chunks: list[list[Word]], clip_duration: float | None) -> str:
@@ -168,8 +203,9 @@ def render_ass(title: str, chunks: list[list[Word]], clip_duration: float | None
             if clip_duration is not None:
                 end = min(end, clip_duration)
             text = _line_text(tokens, word_index)
+            margin = HOOK_MARGIN if start < HOOK_SECONDS else 0
             lines.append(
-                f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,0,0,0,,{text}\n"
+                f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,0,0,{margin},,{text}\n"
             )
     return "".join(lines)
 

@@ -12,6 +12,7 @@ dependencies = [
   "google-auth>=2.35",
   "google-auth-oauthlib>=1.2",
   "numpy>=2.0",
+  "pillow>=10",
   "opencv-python-headless>=4.10,<5",
   "yt-dlp>=2025.1.15",
 ]

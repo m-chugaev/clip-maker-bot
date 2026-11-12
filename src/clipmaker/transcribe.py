@@ -28,7 +28,7 @@ def _model(name: str, device: str, compute_type: str, cache: str):
     )
 
 
-def transcribe_pcm(pcm: np.ndarray, settings: Settings) -> list[Word]:
+def transcribe_pcm(pcm: np.ndarray, settings: Settings, *, vad: bool = True) -> list[Word]:
     if pcm.size == 0:
         raise ClipError("нет звука")
     model = _model(
@@ -44,7 +44,7 @@ def transcribe_pcm(pcm: np.ndarray, settings: Settings) -> list[Word]:
             np.ascontiguousarray(pcm, dtype=np.float32),
             language=lang,
             word_timestamps=True,
-            vad_filter=True,
+            vad_filter=vad,
             beam_size=5,
         )
     except Exception as exc:

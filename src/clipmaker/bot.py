@@ -29,6 +29,16 @@ from clipmaker.chat import download_chat
 from clipmaker.clips import download_clips
 from clipmaker.config import Settings
 from clipmaker.download import download_section, fetch_metadata
+from clipmaker.edit import (
+    EditPlan,
+    approval_text,
+    build_description,
+    build_tags,
+    normalize_title,
+    parse_hook_offset,
+    with_hook,
+    with_title,
+)
 from clipmaker.errors import ClipError, public_error
 from clipmaker.ffmpeg_util import extract_frame, extract_frames, probe_media
 from clipmaker.graph import Crop
@@ -40,7 +50,7 @@ from clipmaker.jobs import (
     parse_restart,
     restart_callback,
 )
-from clipmaker.pipeline import ClipSpec, run_clip
+from clipmaker.pipeline import ClipSpec, prepare_clip, render_source
 from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
 from clipmaker.progress import ChatEditGate, format_done, format_failure, format_status
 from clipmaker.queue import JobQueue
@@ -111,6 +121,10 @@ class Session:
     proposal: Crop | None = None
     yt_message_id: int | None = None
     yt_title: str = ""
+    pending_plan: EditPlan | None = None
+    pending_event: asyncio.Event | None = None
+    pending_decision: str = ""
+    pending_duration: float = 0.0
     touched: float = field(default_factory=time.time)
 
 
@@ -301,6 +315,18 @@ def _yt_ask_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=data)]])
 
 
+def _edit_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=text.SHOOT, callback_data="ed:go"),
+                InlineKeyboardButton(text=text.EDIT_TITLE_BUTTON, callback_data="ed:title"),
+                InlineKeyboardButton(text=text.EDIT_HOOK_BUTTON, callback_data="ed:hook"),
+            ]
+        ]
+    )
+
+
 def _yt_confirm_keyboard(message_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -365,6 +391,7 @@ class BotApp:
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
         self.router.callback_query.register(self.on_youtube_button, F.data.startswith("yt:"))
+        self.router.callback_query.register(self.on_edit, F.data.startswith("ed:"))
         self.router.callback_query.register(self.on_restart, F.data.startswith("re:"))
 
     def _edit_gate(self, chat_id: int) -> ChatEditGate:
@@ -417,6 +444,7 @@ class BotApp:
         if not await self._allowed(message):
             return
         session = self._session(message.from_user.id)
+        self._release_edit(session, "cancel")
         session.generation += 1
         session.awaiting = None
         session.ranges = ()
@@ -515,6 +543,32 @@ class BotApp:
                 await message.answer(text.STALE)
                 return
             await message.answer(title, reply_markup=_yt_confirm_keyboard(session.yt_message_id))
+            return
+        if session.awaiting in {"edit-title", "edit-hook"}:
+            if "twitch.tv" in body.lower() or body.strip().lower().startswith("http"):
+                parsed = self._parse_or_none(body)
+                if parsed and (parsed.url or parsed.ranges):
+                    await self._begin(message, parsed)
+                    return
+            plan = session.pending_plan
+            if not isinstance(plan, EditPlan):
+                session.awaiting = None
+                await message.answer(text.STALE)
+                return
+            if session.awaiting == "edit-title":
+                title = normalize_title(body)
+                if title is None:
+                    await message.answer(text.APPROVE_BAD_TITLE)
+                    return
+                session.pending_plan = with_title(plan, title)
+            else:
+                offset = parse_hook_offset(body, session.pending_duration)
+                if offset is None:
+                    await message.answer(text.APPROVE_BAD_HOOK)
+                    return
+                session.pending_plan = with_hook(plan, offset, session.pending_duration)
+            session.awaiting = None
+            await message.answer(approval_text(session.pending_plan), reply_markup=_edit_keyboard())
             return
         if session.awaiting == "crop":
             try:
@@ -692,6 +746,7 @@ class BotApp:
     async def _begin(self, message: Message, parsed: ParsedMessage) -> None:
         user_id = message.from_user.id
         session = self._session(user_id)
+        self._release_edit(session, "cancel")
         session.generation += 1
         generation = session.generation
         if parsed.url:
@@ -835,6 +890,8 @@ class BotApp:
         if not self._alive(user_id, generation):
             return
         session = self.sessions[user_id]
+        if session.pending_event is not None:
+            self._release_edit(session, "cancel")
         overlay = resolve_overlay(session.overlay, self.prefs.overlay(user_id), self.settings.overlay_default)
         total = len(session.ranges)
         for index, item in enumerate(session.ranges, start=1):
@@ -863,7 +920,13 @@ class BotApp:
                 status.task = asyncio.create_task(status.clock())
             await self._submit_tracked(
                 job_id,
-                lambda spec=spec, status=status: self._job_render(chat_id, spec, status),
+                lambda spec=spec, status=status, user_id=user_id, generation=generation: self._job_render(
+                    chat_id,
+                    spec,
+                    status,
+                    user_id,
+                    generation,
+                ),
             )
 
     async def _open_status(
@@ -946,7 +1009,106 @@ class BotApp:
         await asyncio.to_thread(save_preview, shown, guess, dest)
         return dest, proposal, label
 
-    async def _job_render(self, chat_id: int, spec: ClipSpec, status: ClipStatus | None = None) -> None:
+    def _release_edit(self, session: Session, decision: str) -> None:
+        session.pending_decision = decision
+        event = session.pending_event
+        if event is not None and not event.is_set():
+            event.set()
+
+    async def _approve_edit(
+        self,
+        user_id: int,
+        chat_id: int,
+        generation: int | None,
+        plan: EditPlan,
+        duration: float,
+        status: ClipStatus | None,
+    ) -> EditPlan | None:
+        session = self._session(user_id)
+        if generation is not None and not self._alive(user_id, generation):
+            if status is not None and not status.closed:
+                await status.finish(text.CANCELLED)
+            return None
+        event = asyncio.Event()
+        session.pending_plan = plan
+        session.pending_event = event
+        session.pending_decision = ""
+        session.pending_duration = duration
+        session.awaiting = None
+        await self.bot.send_message(chat_id, approval_text(plan), reply_markup=_edit_keyboard())
+        if status is not None:
+            await status.edit("render", None, "жду решение")
+        deadline = time.monotonic() + 15 * 60
+        decision = ""
+        approved: EditPlan | None = None
+        try:
+            while time.monotonic() < deadline:
+                if generation is not None and not self._alive(user_id, generation):
+                    decision = "cancel"
+                    break
+                if event.is_set():
+                    decision = session.pending_decision or "cancel"
+                    break
+                try:
+                    await asyncio.wait_for(event.wait(), 1)
+                except TimeoutError:
+                    continue
+            else:
+                decision = "timeout"
+            if decision == "go" and isinstance(session.pending_plan, EditPlan):
+                approved = session.pending_plan
+        finally:
+            if session.pending_event is event:
+                session.pending_plan = None
+                session.pending_event = None
+                session.pending_decision = ""
+                if session.awaiting in {"edit-title", "edit-hook"}:
+                    session.awaiting = None
+        if approved is not None:
+            return approved
+        if status is not None and not status.closed:
+            line = text.APPROVE_TIMEOUT if decision == "timeout" else text.CANCELLED
+            await status.finish(line)
+        return None
+
+    async def on_edit(self, query: CallbackQuery) -> None:
+        user = query.from_user
+        if user is None or user.id not in self.settings.allowed_user_ids:
+            await query.answer(text.ACCESS)
+            return
+        session = self._session(user.id)
+        if session.pending_plan is None or session.pending_event is None:
+            await query.answer(text.STALE)
+            return
+        action = (query.data or "").split(":", 1)[-1]
+        message = query.message
+        if action == "go":
+            session.pending_decision = "go"
+            session.pending_event.set()
+            await query.answer(text.SHOOT)
+            return
+        if action == "title":
+            session.awaiting = "edit-title"
+            await query.answer()
+            if message is not None:
+                await message.answer(text.APPROVE_TITLE)
+            return
+        if action == "hook":
+            session.awaiting = "edit-hook"
+            await query.answer()
+            if message is not None:
+                await message.answer(text.APPROVE_HOOK)
+            return
+        await query.answer(text.STALE)
+
+    async def _job_render(
+        self,
+        chat_id: int,
+        spec: ClipSpec,
+        status: ClipStatus | None = None,
+        user_id: int | None = None,
+        generation: int | None = None,
+    ) -> None:
         work = Path(tempfile.mkdtemp(prefix="clip-", dir=self.settings.temp_dir))
         loop = asyncio.get_running_loop()
 
@@ -965,41 +1127,86 @@ class BotApp:
             future.add_done_callback(_done)
 
         error: BaseException | None = None
+        plan = None
         try:
-            path = await asyncio.to_thread(run_clip, spec, self.settings, work, self.ffmpeg, on_stage)
-            if status is not None:
-                await status.edit("upload", None)
-                await status.finish()
-            caption = text.say(f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}", emoji="🎬")
-            markup = _yt_ask_keyboard() if self._youtube_configured() else None
-            sent = await self.bot.send_video(
+            if user_id is None:
+                raise ClipError("нет сессии")
+            prepared = await asyncio.to_thread(prepare_clip, spec, self.settings, work, self.ffmpeg, on_stage)
+            plan = await self._approve_edit(
+                user_id,
                 chat_id,
-                FSInputFile(path),
-                caption=caption,
-                width=1080,
-                height=1920,
-                supports_streaming=True,
-                duration=max(1, int(round(spec.end - spec.start))),
-                reply_markup=markup,
+                generation,
+                prepared.plan,
+                prepared.duration,
+                status,
             )
-            if markup is not None:
-                try:
-                    self.clips.remember(
-                        sent.message_id,
-                        path,
-                        spec.channel,
-                        spec.start,
-                        spec.end,
-                        spec.vod_id,
-                    )
-                except OSError:
-                    logger.exception("keep clip failed")
-                    with contextlib.suppress(Exception):
-                        await self.bot.edit_message_reply_markup(
-                            chat_id=chat_id,
-                            message_id=sent.message_id,
-                            reply_markup=None,
+            if plan is not None:
+                path = await asyncio.to_thread(
+                    render_source,
+                    ffmpeg=self.ffmpeg,
+                    source=prepared.source,
+                    src_w=prepared.src_w,
+                    src_h=prepared.src_h,
+                    has_audio=prepared.has_audio,
+                    trim_start=prepared.trim_start,
+                    duration=prepared.duration,
+                    crop=None if spec.no_webcam else spec.crop,
+                    overlay=spec.overlay,
+                    settings=self.settings,
+                    work=work,
+                    title=spec.channel,
+                    words=prepared.words,
+                    plan=plan,
+                    retime=True,
+                    on_stage=on_stage,
+                )
+                if status is not None:
+                    await status.edit("upload", None)
+                for caption, name in (
+                    (text.FRAME_HOOK, "qa-hook.jpg"),
+                    (text.FRAME_MIDDLE, "qa-middle.jpg"),
+                    (text.FRAME_END, "qa-end.jpg"),
+                ):
+                    frame = work / name
+                    if not frame.is_file():
+                        continue
+                    try:
+                        await self.bot.send_photo(chat_id, FSInputFile(frame), caption=caption)
+                    except Exception:
+                        logger.warning("qa frame send failed", exc_info=True)
+                caption = text.say(f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}", emoji="🎬")
+                markup = _yt_ask_keyboard() if self._youtube_configured() else None
+                sent = await self.bot.send_video(
+                    chat_id,
+                    FSInputFile(path),
+                    caption=caption,
+                    width=1080,
+                    height=1920,
+                    supports_streaming=True,
+                    duration=max(1, int(round(plan.duration))),
+                    reply_markup=markup,
+                )
+                if status is not None and not status.closed:
+                    await status.finish()
+                if markup is not None:
+                    try:
+                        self.clips.remember(
+                            sent.message_id,
+                            path,
+                            spec.channel,
+                            spec.start,
+                            spec.end,
+                            spec.vod_id,
+                            plan.title,
                         )
+                    except OSError:
+                        logger.exception("keep clip failed")
+                        with contextlib.suppress(Exception):
+                            await self.bot.edit_message_reply_markup(
+                                chat_id=chat_id,
+                                message_id=sent.message_id,
+                                reply_markup=None,
+                            )
         except Exception as exc:
             logger.exception("render failed")
             error = exc
@@ -1307,6 +1514,7 @@ class BotApp:
             "channel": clip.channel,
             "start": clip.start,
             "end": clip.end,
+            "vod_id": clip.vod_id,
             "clip_message_id": message_id,
         }
         job_id = self.jobs.save(user.id, message.chat.id, "youtube", payload_job)
@@ -1332,9 +1540,11 @@ class BotApp:
         path = Path(clip.path)
         title = payload
         chat_id = message.chat.id
+        description = build_description(channel=clip.channel, vod_id=clip.vod_id, start=clip.start)
+        tags = build_tags(clip.channel)
 
         async def job() -> None:
-            await self._job_youtube(chat_id, message_id, path, title, status)
+            await self._job_youtube(chat_id, message_id, path, title, status, description, tags)
 
         try:
             await self._submit_tracked(job_id, job)
@@ -1351,6 +1561,8 @@ class BotApp:
         path: Path,
         title: str,
         status: ClipStatus | None,
+        description: str = "",
+        tags: list[str] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
 
@@ -1383,6 +1595,8 @@ class BotApp:
                 self.settings.youtube_privacy,
                 credentials,
                 on_progress,
+                description=description,
+                tags=tags,
             )
         except Exception as exc:
             logger.exception("youtube upload failed")
@@ -1469,7 +1683,7 @@ class BotApp:
             status = await self._open_status(job.chat_id, 1, 1, spec.channel, spec.start, spec.end, job_id=new_id)
             if status is not None:
                 status.task = asyncio.create_task(status.clock())
-            await self._job_render(job.chat_id, spec, status)
+            await self._job_render(job.chat_id, spec, status, job.user_id, None)
         finally:
             self._running.discard(new_id)
 
@@ -1495,7 +1709,10 @@ class BotApp:
         channel = str(payload.get("channel") or "")
         start = float(payload.get("start") or 0)
         end = float(payload.get("end") or 0)
+        vod_id = str(payload.get("vod_id") or "")
         clip_message_id = int(payload.get("clip_message_id") or 0)
+        description = build_description(channel=channel, vod_id=vod_id, start=start)
+        tags = build_tags(channel)
         new_id = self.jobs.save(job.user_id, job.chat_id, "youtube", dict(payload))
         self._running.add(new_id)
         self._yt_busy.add(clip_message_id)
@@ -1516,7 +1733,7 @@ class BotApp:
             )
             if status is not None:
                 status.task = asyncio.create_task(status.clock())
-            await self._job_youtube(job.chat_id, clip_message_id, path, title, status)
+            await self._job_youtube(job.chat_id, clip_message_id, path, title, status, description, tags)
         finally:
             self._running.discard(new_id)
             self._yt_busy.discard(clip_message_id)

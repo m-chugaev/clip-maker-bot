@@ -1,0 +1,128 @@
+from clipmaker.edit import (
+    build_description,
+    build_segments,
+    build_tags,
+    cut_pauses,
+    drop_silent,
+    fit_length,
+    hook_title,
+    loudnorm_filter,
+    normalize_title,
+    parse_hook_offset,
+    parse_loudnorm,
+    pick_hook,
+    plan_edit,
+    snap_words,
+)
+from clipmaker.subs import Word, censor_word, split_lines
+
+
+def _words(*pairs: tuple[float, float, str]) -> list[Word]:
+    return [Word(start, end, token) for start, end, token in pairs]
+
+
+def test_long_pauses_are_cut_and_short_ones_stay():
+    words = _words((0.0, 0.3, "hi"), (0.5, 0.7, "there"), (2.2, 2.4, "boom"))
+    keeps = cut_pauses(words, 8.0)
+    assert keeps == [(0.0, 0.85), (2.2, 2.55)]
+    quiet = cut_pauses([], 8.0)
+    assert quiet == [(0.0, 8.0)]
+    long_quiet = cut_pauses([], 70.0)
+    assert long_quiet[0][1] - long_quiet[0][0] <= 50.0
+    assert long_quiet[0][1] == 70.0
+
+
+def test_short_story_is_not_stretched_and_long_story_keeps_the_ending():
+    short = fit_length([(0.0, 8.0)], hook_len=3.0)
+    assert short == [(0.0, 8.0)]
+    long = fit_length([(0.0, 20.0), (30.0, 50.0), (60.0, 90.0)], hook_len=3.0)
+    assert long[-1][1] == 90.0
+    assert sum(end - start for start, end in long) <= 50.0 - 3.0
+
+
+def test_subtitle_lines_and_profanity_mask():
+    lines = split_lines(["he", "walked", "into", "the", "fire"])
+    assert [word for line in lines for word in line] == ["he", "walked", "into", "the", "fire"]
+    assert all(1 <= len(line) <= 3 for line in lines)
+    assert all(line[-1] not in {"the", "a", "of"} for line in lines)
+    assert censor_word("fuck!") == "***!"
+    assert censor_word("class") == "class"
+    assert censor_word("Fuck-Ass!") == "***-***!"
+
+
+def test_hook_title_does_not_repeat_the_opening():
+    words = _words(
+        (0.0, 0.2, "hello"),
+        (0.2, 0.4, "there"),
+        (0.4, 0.6, "friend"),
+        (1.2, 1.4, "he"),
+        (1.4, 1.6, "walked"),
+        (1.6, 1.8, "into"),
+        (1.8, 2.0, "the"),
+        (2.0, 2.2, "fire"),
+    )
+    title = hook_title(words)
+    assert title == "HE WALKED INTO THE FIRE"
+    assert title.casefold() != "hello there friend"
+    assert normalize_title("he walked in") == "HE WALKED IN"
+    assert normalize_title("no") is None
+    assert "<" not in (normalize_title("he <walked> in") or "")
+    assert parse_hook_offset("0:03", 10) == 3
+    assert parse_hook_offset("12", 10) is None
+
+
+def test_punch_schedule_is_uneven_and_ends_on_the_face():
+    segments = build_segments((4.0, 7.0), [(0.0, 30.0)])
+    assert segments[0].kind == "hook" and segments[0].fade_in is False and segments[0].zoom == 1.12
+    assert segments[1].kind == "flash"
+    story = [segment for segment in segments if segment.kind == "story"]
+    assert story[-1].face and story[-1].zoom == 1.65
+    full = [segment for segment in story if not segment.face]
+    assert full
+    assert all(1.10 <= segment.zoom <= 1.12 for segment in full)
+    assert all(2.0 <= round(segment.duration, 2) <= 4.0 for segment in full[:-1])
+    total = sum(segment.duration for segment in segments)
+    face_at = sum(segment.duration for segment in segments if not segment.face)
+    # The face window is the tail. A slice that started just before it can be absorbed.
+    assert total - face_at >= 6.0
+    jumped = build_segments((0.0, 3.0), [(0.0, 4.0), (10.0, 16.0)])
+    assert any(abs(segment.start - 10.0) < 1e-6 for segment in jumped if segment.kind == "story")
+    plan = plan_edit(_words((0.2, 0.4, "go"), (0.5, 0.7, "now"), (0.8, 1.0, "please")), 10)
+    assert plan.duration < 25
+    assert pick_hook([], 10) == (7.0, 10.0)
+
+
+def test_silence_hallucinations_drop_and_cuts_snap():
+    words = _words((0.0, 0.4, "real"), (1.0, 1.3, "ghost"))
+    assert [word.word for word in drop_silent(words, [0.08, 0.001])] == ["real"]
+    snapped = snap_words(_words((1.02, 1.4, "hi")), [1.0, 3.0])
+    assert snapped[0].start == 1.0
+
+
+def test_description_matches_the_template_and_has_no_brackets():
+    text = build_description(
+        channel="<Kai>",
+        vod_id="2924282282",
+        start=32 * 3600 + 16 * 60 + 2,
+        stream_title="PLAYING <GTA>",
+    )
+    assert "<" not in text and ">" not in text
+    assert text.startswith("Clip from Kai\n")
+    assert "Twitch: https://www.twitch.tv/kai\n" in text
+    assert "Stream: PLAYING GTA\n" in text
+    assert "VOD: https://www.twitch.tv/videos/2924282282?t=32h16m2s\n" in text
+    assert "All credit goes to Kai. Clip edited by Chat Explodes." in text
+    assert "If you're the creator and want this removed, contact me and I'll take it down." in text
+    assert "🔔 Subscribe for the funniest Twitch moments: @ChatExplodesMoments" in text
+    assert "#shorts #Twitch #Kai #TwitchClips" in text
+    assert "TAGS\n" in text
+    assert all("<" not in tag and ">" not in tag for tag in build_tags("<Kai>"))
+    measured = parse_loudnorm(
+        '{ "input_i" : "-9.23", "input_tp" : "0.54", "input_lra" : "14.00", '
+        '"input_thresh" : "-20.73", "target_offset" : "-0.87" }'
+    )
+    assert measured is not None
+    filt = loudnorm_filter(measured)
+    assert "measured_I=-9.23" in filt
+    assert "linear=true" in filt
+    assert loudnorm_filter(None) == "loudnorm=I=-14:TP=-1:LRA=11"

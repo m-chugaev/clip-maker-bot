@@ -27,6 +27,7 @@ class StoredClip:
     start: float
     end: float
     vod_id: str
+    title: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,11 +58,12 @@ class ClipStore:
         start: float,
         end: float,
         vod_id: str,
+        title: str = "",
     ) -> Path:
         self.directory.mkdir(parents=True, exist_ok=True)
         dest = self.directory / f"{message_id}.mp4"
         shutil.move(str(source), dest)
-        self._items[message_id] = StoredClip(message_id, str(dest), channel, start, end, vod_id)
+        self._items[message_id] = StoredClip(message_id, str(dest), channel, start, end, vod_id, title)
         self._save()
         return dest
 
@@ -95,6 +97,7 @@ class ClipStore:
                     float(row.get("start") or 0),
                     float(row.get("end") or 0),
                     str(row.get("vod_id") or ""),
+                    str(row.get("title") or ""),
                 )
             except (TypeError, ValueError):
                 continue
@@ -108,6 +111,7 @@ class ClipStore:
                 "start": item.start,
                 "end": item.end,
                 "vod_id": item.vod_id,
+                "title": item.title,
             }
             for item in self._items.values()
         }
@@ -152,7 +156,7 @@ def clip_title(channel: str, start: float, end: float, vod_id: str = "") -> str:
 
 
 def fit_title(text: str) -> str:
-    raw = " ".join((text or "").split())
+    raw = " ".join((text or "").replace("<", " ").replace(">", " ").split())
     if raw.casefold().endswith(SHORTS_TAG):
         raw = raw[: -len(SHORTS_TAG)].rstrip()
     suffix = f" {SHORTS_TAG}"
@@ -173,7 +177,10 @@ def accept_title(text: str) -> str:
 def open_draft(clip: StoredClip) -> tuple[YoutubeDraft, str]:
     if not Path(clip.path).is_file():
         raise FileNotFoundError(clip.path)
-    title = clip_title(clip.channel, clip.start, clip.end, clip.vod_id)
+    if clip.title.strip():
+        title = fit_title(clip.title)
+    else:
+        title = clip_title(clip.channel, clip.start, clip.end, clip.vod_id)
     return YoutubeDraft(clip.message_id, title, False), title
 
 
@@ -200,9 +207,14 @@ def apply_callback(
     return draft, "stale", ""
 
 
-def upload_body(title: str, privacy: str) -> dict:
+def upload_body(title: str, privacy: str, description: str = "", tags: list[str] | None = None) -> dict:
+    snippet: dict[str, object] = {"title": title, "categoryId": CATEGORY_GAMING}
+    if description:
+        snippet["description"] = description
+    if tags:
+        snippet["tags"] = list(tags)
     return {
-        "snippet": {"title": title, "categoryId": CATEGORY_GAMING},
+        "snippet": snippet,
         "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
 
@@ -263,7 +275,16 @@ def run_resumable(request, on_progress) -> str:
     return video_id
 
 
-def upload_video(path: Path, title: str, privacy: str, credentials, on_progress=None, service=None) -> str:
+def upload_video(
+    path: Path,
+    title: str,
+    privacy: str,
+    credentials,
+    on_progress=None,
+    service=None,
+    description: str = "",
+    tags: list[str] | None = None,
+) -> str:
     from googleapiclient.http import MediaFileUpload
 
     if service is None:
@@ -271,7 +292,8 @@ def upload_video(path: Path, title: str, privacy: str, credentials, on_progress=
 
         service = build("youtube", "v3", credentials=credentials, cache_discovery=False)
     media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
-    request = service.videos().insert(part="snippet,status", body=upload_body(title, privacy), media_body=media)
+    body = upload_body(title, privacy, description, tags)
+    request = service.videos().insert(part="snippet,status", body=body, media_body=media)
     return run_resumable(request, on_progress)
 
 

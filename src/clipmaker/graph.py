@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from clipmaker.edit import AUDIO_FADE, END_CARD_SECONDS, FLASH_SECONDS, HOOK_SECONDS
 from clipmaker.errors import ClipError
 
 OUT_W = 1080
@@ -96,6 +98,16 @@ def overlay_timing(clip_duration: float, asset_duration: float) -> tuple[float, 
     return head, shown, delay
 
 
+def end_overlay_timing(
+    clip_duration: float,
+    asset_duration: float,
+    window: float = END_CARD_SECONDS,
+) -> tuple[float, float, float]:
+    shown = min(max(clip_duration, 0.0), max(asset_duration, 0.0), max(window, 0.0))
+    delay = max(0.0, clip_duration - shown)
+    return 0.0, shown, delay
+
+
 def encode_args(crf: int, preset: str) -> list[str]:
     return [
         "-c:v",
@@ -143,8 +155,18 @@ def _ass_filter(ass_path: str | None, fonts_dir: str | None) -> str:
     return f"ass={escaped}"
 
 
-def _overlay_filter(spec: OverlaySpec, clip_duration: float) -> str:
-    head, shown, delay = overlay_timing(clip_duration, spec.asset_duration)
+def _overlay_filter(
+    spec: OverlaySpec,
+    clip_duration: float,
+    *,
+    input_index: int = 1,
+    source: str = "[vsub]",
+    window: float | None = None,
+) -> str:
+    if window is None:
+        head, shown, delay = overlay_timing(clip_duration, spec.asset_duration)
+    else:
+        head, shown, delay = end_overlay_timing(clip_duration, spec.asset_duration, window)
     parts: list[str] = []
     if None not in (spec.crop_x, spec.crop_y, spec.crop_w, spec.crop_h):
         parts.append(f"crop={spec.crop_w}:{spec.crop_h}:{spec.crop_x}:{spec.crop_y}")
@@ -159,8 +181,8 @@ def _overlay_filter(spec: OverlaySpec, clip_duration: float) -> str:
     parts.append("format=yuva420p")
     chain = ",".join(parts)
     return (
-        f"[1:v]{chain}[ov];"
-        f"[vsub][ov]overlay=x=(W-w)/2:y=H-h-{spec.margin}:eof_action=pass:repeatlast=0:format=auto[vout]"
+        f"[{input_index}:v]{chain}[ov];"
+        f"{source}[ov]overlay=x=(W-w)/2:y=H-h-{spec.margin}:eof_action=pass:repeatlast=0:format=auto[vout]"
     )
 
 
@@ -216,6 +238,201 @@ def render_command(
     overlay_path: str | None = None,
 ) -> list[str]:
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", source]
+    if overlay_path:
+        cmd.extend(["-i", overlay_path])
+    cmd.extend(
+        [
+            "-filter_complex",
+            graph,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            *encode_args(crf, preset),
+            "-t",
+            f"{duration:.3f}",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            output,
+        ]
+    )
+    return cmd
+
+
+def zoom_filter(zoom: float, face: bool) -> str:
+    if zoom < 1.02:
+        return "setsar=1,format=yuv420p"
+    sw = int(round(OUT_W * zoom))
+    sh = int(round(OUT_H * zoom))
+    if sw % 2:
+        sw += 1
+    if sh % 2:
+        sh += 1
+    x = max(0, (sw - OUT_W) // 2)
+    y = 0 if face else max(0, (sh - OUT_H) // 2)
+    return f"scale={sw}:{sh}:flags=lanczos,crop={OUT_W}:{OUT_H}:{x}:{y},setsar=1,format=yuv420p"
+
+
+def _audio_fade(duration: float, fade_in: bool) -> str:
+    fade = min(AUDIO_FADE, max(0.0, duration) / 3)
+    if fade < 0.001:
+        return ""
+    parts: list[str] = []
+    if fade_in:
+        parts.append(f"afade=t=in:st=0:d={fade:.3f}")
+    parts.append(f"afade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}")
+    return "," + ",".join(parts)
+
+
+def _stereo() -> str:
+    return "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+
+
+def _video_piece(
+    index: int,
+    kind: str,
+    start: float,
+    end: float,
+    zoom: float,
+    face: bool,
+    crop: Crop | None,
+    src_w: int,
+    src_h: int,
+) -> str:
+    label = f"v{index}"
+    if kind == "flash":
+        return (
+            f"color=c=white:s={OUT_W}x{OUT_H}:r=60,"
+            f"trim=duration={FLASH_SECONDS:.6f},setpts=PTS-STARTPTS,fps=60,format=yuv420p[{label}]"
+        )
+    if end - start < 0.02:
+        raise ClipError("пустой кусок")
+    trim = f"trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS,fps=60"
+    zoomed = zoom_filter(zoom, face)
+    if crop is None:
+        return f"[0:v]{trim},{cover_filter(src_w, src_h, OUT_W, OUT_H)},{zoomed}[{label}]"
+    x, y, w, h = fit_crop(crop, src_w, src_h)
+    cam = (
+        f"crop={w}:{h}:{x}:{y},"
+        f"scale={OUT_W}:{CAM_H}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={OUT_W}:{CAM_H},setsar=1,format=yuv420p"
+    )
+    game = cover_filter(src_w, src_h, OUT_W, GAME_H)
+    return (
+        f"[0:v]{trim},split=2[g{index}][c{index}];"
+        f"[c{index}]{cam}[co{index}];"
+        f"[g{index}]{game}[go{index}];"
+        f"[co{index}][go{index}]vstack=inputs=2,setsar=1,fps=60,format=yuv420p,{zoomed}[{label}]"
+    )
+
+
+def _audio_piece(index: int, kind: str, start: float, end: float, fade_in: bool, has_audio: bool) -> str:
+    label = f"a{index}"
+    if kind == "flash":
+        return (
+            "aevalsrc=0.25*sin(2*PI*(1400-800*t)*t):"
+            f"d={FLASH_SECONDS + 0.05:.3f}:s=48000,"
+            f"atrim=duration={FLASH_SECONDS:.6f},asetpts=PTS-STARTPTS,volume=0.35,{_stereo()}[{label}]"
+        )
+    duration = max(0.04, end - start)
+    fades = _audio_fade(duration, fade_in)
+    if has_audio:
+        return (
+            f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS"
+            f"{fades},{_stereo()}[{label}]"
+        )
+    return (
+        "anullsrc=sample_rate=48000:channel_layout=stereo,"
+        f"atrim=duration={duration:.3f},asetpts=PTS-STARTPTS,{_stereo()}[{label}]"
+    )
+
+
+def build_template_graph(
+    *,
+    src_w: int,
+    src_h: int,
+    crop: Crop | None,
+    segments: Sequence[tuple[str, float, float, float, bool, bool]],
+    ass_path: str | None,
+    fonts_dir: str | None,
+    title: bool,
+    overlay: OverlaySpec | None,
+    has_audio: bool,
+    duration: float,
+) -> str:
+    if not segments:
+        raise ClipError("пустой диапазон")
+    parts: list[str] = []
+    vlabels: list[str] = []
+    alabels: list[str] = []
+    for index, (kind, start, end, zoom, face, fade_in) in enumerate(segments):
+        parts.append(_video_piece(index, kind, start, end, zoom, face, crop, src_w, src_h))
+        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio))
+        vlabels.append(f"[v{index}]")
+        alabels.append(f"[a{index}]")
+    count = len(segments)
+    parts.append("".join(vlabels) + f"concat=n={count}:v=1:a=0[vcat]")
+    parts.append("".join(alabels) + f"concat=n={count}:v=0:a=1[acat]")
+    ass = _ass_filter(ass_path, fonts_dir)
+    if ass:
+        parts.append(f"[vcat]{ass}[vsub]")
+    else:
+        parts.append("[vcat]null[vsub]")
+    video = "[vsub]"
+    next_input = 1
+    if title:
+        parts.append(f"[{next_input}:v]format=rgba[hookpng]")
+        parts.append(
+            f"{video}[hookpng]overlay=0:0:enable='lt(t,{HOOK_SECONDS:.3f})':format=auto[vhook]"
+        )
+        video = "[vhook]"
+        next_input += 1
+    if overlay is not None:
+        parts.append(
+            _overlay_filter(
+                overlay,
+                duration,
+                input_index=next_input,
+                source=video,
+                window=END_CARD_SECONDS,
+            )
+        )
+    else:
+        parts.append(f"{video}format=yuv420p,setsar=1[vout]")
+    parts.append(f"[acat]highpass=f=80,{_stereo()}[aout]")
+    return ";".join(parts)
+
+
+def build_audio_edit_graph(
+    segments: Sequence[tuple[str, float, float, float, bool, bool]],
+    has_audio: bool,
+) -> str:
+    parts: list[str] = []
+    labels: list[str] = []
+    for index, (kind, start, end, _zoom, _face, fade_in) in enumerate(segments):
+        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio))
+        labels.append(f"[a{index}]")
+    count = len(segments)
+    parts.append("".join(labels) + f"concat=n={count}:v=0:a=1[acat]")
+    parts.append("[acat]highpass=f=80,aformat=sample_fmts=fltp:sample_rates=16000:channel_layouts=mono[aout]")
+    return ";".join(parts)
+
+
+def render_template_command(
+    ffmpeg: str,
+    source: str,
+    output: str,
+    graph: str,
+    crf: int,
+    preset: str,
+    duration: float,
+    title_png: str | None = None,
+    overlay_path: str | None = None,
+) -> list[str]:
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", source]
+    if title_png:
+        cmd.extend(["-loop", "1", "-framerate", "60", "-i", title_png])
     if overlay_path:
         cmd.extend(["-i", overlay_path])
     cmd.extend(

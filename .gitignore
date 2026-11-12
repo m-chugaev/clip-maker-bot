@@ -12,6 +12,8 @@ data/youtube_client_secret.json
 data/youtube_token.json
 tmp/
 assets/fonts/*.ttf
+!assets/fonts/Anton-Regular.ttf
+!assets/fonts/Bangers-Regular.ttf
 assets/models/*.onnx
 assets/bin/*
 !assets/bin/.gitkeep
