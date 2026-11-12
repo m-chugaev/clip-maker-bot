@@ -77,7 +77,7 @@ def render_title_png(text: str, dest: Path, font_path: Path) -> None:
     paste_y = int(round(SEAM_Y - center_y))
     _composite(canvas, layer, paste_x, paste_y)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(dest, "PNG")
+    canvas.save(dest, "TIFF")  # bundled ffmpeg has no PNG decoder (no zlib)
 
 
 def _composite(canvas: Image.Image, layer: Image.Image, x: int, y: int) -> None:

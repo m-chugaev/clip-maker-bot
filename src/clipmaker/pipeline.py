@@ -327,7 +327,7 @@ def render_source(
         ass_path = work / "subs.ass"
         ass_path.write_text(build_caption_ass(spoken, plan.title or title, output_duration), encoding="utf-8")
         fonts_dir = str(settings.font_path.parent)
-    title_png = work / "hook.png"
+    title_png = work / "hook.tiff"
     render_title_png(plan.title, title_png, bangers_path(settings))
     overlay_spec = None
     overlay_file = None
