@@ -10,7 +10,7 @@ from clipmaker.graph import (
     zoom_filter,
 )
 from clipmaker.subs import Word
-from clipmaker.titlecard import render_title_png
+from clipmaker.titlecard import render_title_png, title_layout
 
 
 def _rows(plan):
@@ -58,6 +58,19 @@ def test_template_graph_has_the_hook_flash_and_ending():
     assert "chromakey=0x00FF00:0.12:0.08" in graph
     assert "crop=1080:1920:351:0" in graph
     assert "[2:v]" in graph
+
+
+def test_title_stays_large_and_wraps_instead_of_shrinking(tmp_path: Path):
+    font = Path("assets/fonts/Bangers-Regular.ttf")
+    size, lines = title_layout("HE WALKED INTO THE FIRE", font)
+    assert size == 120
+    assert lines == ["HE WALKED INTO THE FIRE"]
+    long_size, long_lines = title_layout("MIGHT HAVE A PROBLEM WITH ROAD RAGE I", font)
+    assert long_size >= 100
+    assert len(long_lines) == 2
+    assert all(long_lines)
+    wrapped = tmp_path / "wrapped.tiff"
+    render_title_png("MIGHT HAVE A PROBLEM WITH ROAD RAGE I", wrapped, font)
 
 
 def test_title_png_sits_on_the_seam(tmp_path: Path):

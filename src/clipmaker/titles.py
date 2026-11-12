@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 SYSTEM = (
     "You write one-line YouTube Shorts hook titles for Twitch clips. "
-    "English. 3 to 8 words. Uppercase. One line. Concrete to what happens. "
+    "English. 3 to 5 words. Uppercase. One line. Concrete to what happens. "
     "Write a new phrase. Do not copy or lightly edit a spoken line. "
     "Do not repeat the first spoken line. Never end mid-sentence or on a dangling word "
     "such as a, the, of, to, at, this, I, my, or with. "
