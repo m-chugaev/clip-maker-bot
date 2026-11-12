@@ -14,6 +14,9 @@ OVERLAY_USAGE = "Напиши +оверлей или -оверлей 🎬"
 HOOKCHECK_ON = "Проверка хука включена ✅"
 HOOKCHECK_OFF = "Проверка хука выключена 🚫"
 HOOKCHECK_USAGE = "Напиши /hookcheck on или off 🎬"
+QAFRAMES_ON = "Кадры проверки включены ✅"
+QAFRAMES_OFF = "Кадры проверки выключены 🚫"
+QAFRAMES_USAGE = "Напиши /qaframes on или off 🖼"
 PICK = "Выбери момент 👇"
 NONE_SELECTED = "Ничего не выбрано 🤷"
 NO_MORE = "Дальше ничего нет 📭"
@@ -57,6 +60,7 @@ HELP = (
     "/nocam — без вебки 🎥\n"
     "+оверлей / -оверлей 🔔\n"
     "/hookcheck — проверка хука 🎬\n"
+    "/qaframes — кадры проверки 🖼\n"
     "/youtube — вход ▶️"
 )
 

@@ -265,6 +265,9 @@ def apply_loudnorm(ffmpeg: str, path: Path) -> None:
     dest.replace(path)
 
 
+QA_FRAME_FILES = ("qa-hook.jpg", "qa-middle.jpg", "qa-end.jpg")
+
+
 def write_qa_frames(ffmpeg: str, video: Path, duration: float, work: Path) -> tuple[Path, Path, Path]:
     points = (
         ("hook", min(1.6, max(0.1, duration * 0.2))),
@@ -276,9 +279,26 @@ def write_qa_frames(ffmpeg: str, video: Path, duration: float, work: Path) -> tu
         dest = work / f"qa-{name}.jpg"
         extract_frame(ffmpeg, video, dest, at)
         if not dest.is_file() or dest.stat().st_size < 1000:
+            logger.warning("qa frame %s missing or too small", dest.name)
             raise ClipError("Не снял проверочный кадр 🖼")
         paths.append(dest)
     return paths[0], paths[1], paths[2]
+
+
+def inspect_qa_frames(work: Path) -> list[Path]:
+    ready: list[Path] = []
+    problems: list[str] = []
+    for name in QA_FRAME_FILES:
+        frame = work / name
+        if frame.is_file() and frame.stat().st_size >= 1000:
+            ready.append(frame)
+        else:
+            problems.append(name)
+    if problems:
+        logger.warning("qa frames problem: %s", ", ".join(problems))
+    elif ready:
+        logger.info("qa frames ok")
+    return ready
 
 
 def render_source(

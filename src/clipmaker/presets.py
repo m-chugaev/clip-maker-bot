@@ -71,19 +71,25 @@ class UserPrefs:
         self.path = path
         self._overlay: dict[str, bool] = {}
         self._hookcheck: dict[str, bool] = {}
+        self._qaframes: dict[str, bool] = {}
         self.load()
 
     def load(self) -> None:
         if not self.path.is_file():
             self._overlay = {}
             self._hookcheck = {}
+            self._qaframes = {}
             return
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         overlay = raw.get("overlay") if isinstance(raw, dict) else None
         hookcheck = raw.get("hookcheck") if isinstance(raw, dict) else None
+        qaframes = raw.get("qaframes") if isinstance(raw, dict) else None
         self._overlay = {str(key): bool(value) for key, value in (overlay or {}).items()}
         self._hookcheck = (
             {str(key): bool(value) for key, value in hookcheck.items()} if isinstance(hookcheck, dict) else {}
+        )
+        self._qaframes = (
+            {str(key): bool(value) for key, value in qaframes.items()} if isinstance(qaframes, dict) else {}
         )
 
     def overlay(self, user_id: int) -> bool | None:
@@ -106,9 +112,23 @@ class UserPrefs:
         self._hookcheck[str(user_id)] = enabled
         self._write()
 
+    def qaframes(self, user_id: int) -> bool | None:
+        key = str(user_id)
+        if key not in self._qaframes:
+            return None
+        return self._qaframes[key]
+
+    def set_qaframes(self, user_id: int, enabled: bool) -> None:
+        self._qaframes[str(user_id)] = enabled
+        self._write()
+
     def _write(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"overlay": self._overlay, "hookcheck": self._hookcheck}
+        payload = {
+            "overlay": self._overlay,
+            "hookcheck": self._hookcheck,
+            "qaframes": self._qaframes,
+        }
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(self.path)
@@ -123,4 +143,8 @@ def resolve_overlay(message_flag: bool | None, user_pref: bool | None, default: 
 
 
 def resolve_hookcheck(user_pref: bool | None) -> bool:
+    return bool(user_pref)
+
+
+def resolve_qaframes(user_pref: bool | None) -> bool:
     return bool(user_pref)
