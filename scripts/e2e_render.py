@@ -10,7 +10,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from clipmaker.config import load_settings
 from clipmaker.download import download_section
-from clipmaker.ffmpeg_util import parse_ffmpeg_probe, probe_media, resolve_ffmpeg, run_ffmpeg
+from clipmaker.ffmpeg_util import (
+    parse_ffmpeg_probe,
+    probe_media,
+    resolve_ffmpeg,
+    run_ffmpeg,
+)
 from clipmaker.graph import Crop
 from clipmaker.pipeline import render_source
 from clipmaker.subs import Word
@@ -110,12 +115,26 @@ def assert_geometry(ffmpeg: str, path: Path) -> None:
     print(f"geometry {info.width}x{info.height} fps={info.fps:.2f} dur={info.duration:.2f}")
 
 
+def _yellow_title(buf: bytes, width: int) -> int:
+    count = 0
+    for y in range(640, 820):
+        for x in range(80, 1000, 4):
+            red, green, blue = pixel(buf, width, x, y)
+            if red > 200 and green > 120 and green > blue:
+                count += 1
+    return count
+
+
 def assert_synthetic_picture(ffmpeg: str, path: Path, shot: Path) -> None:
-    early, width, _height = frame_rgb(ffmpeg, path, 0.1)
-    speech, _, _ = frame_rgb(ffmpeg, path, 0.6)
-    end, _, _ = frame_rgb(ffmpeg, path, 3.6)
+    info = probe_media(ffmpeg, path)
+    hook_at = min(1.6, max(0.2, info.duration * 0.25))
+    after = min(max(hook_at + 0.5, 3.4), max(hook_at + 0.4, info.duration - 0.2))
+    end_at = max(0.2, info.duration - 0.35)
+    hook, width, _height = frame_rgb(ffmpeg, path, hook_at)
+    later, _, _ = frame_rgb(ffmpeg, path, after)
+    end, _, _ = frame_rgb(ffmpeg, path, end_at)
     shot.mkdir(parents=True, exist_ok=True)
-    for name, at in (("early.png", 0.1), ("speech.png", 0.6), ("end.png", 3.6)):
+    for name, at in (("hook.png", hook_at), ("after.png", after), ("end.png", end_at)):
         run_ffmpeg(
             [
                 ffmpeg,
@@ -124,7 +143,7 @@ def assert_synthetic_picture(ffmpeg: str, path: Path, shot: Path) -> None:
                 "-loglevel",
                 "error",
                 "-ss",
-                str(at),
+                f"{at:.3f}",
                 "-i",
                 str(path),
                 "-frames:v",
@@ -133,30 +152,20 @@ def assert_synthetic_picture(ffmpeg: str, path: Path, shot: Path) -> None:
             ],
             timeout=60,
         )
-    cam = pixel(speech, width, 540, 200)
-    game = pixel(speech, width, 540, 1400)
+    cam = pixel(hook, width, 540, 200)
+    game = pixel(hook, width, 540, 1400)
     if cam[0] < 150 or cam[2] < 150 or cam[1] > 80:
         raise SystemExit(f"webcam crop is not magenta: {cam}")
     if not (game[2] > 120 and game[0] < 80 and game[1] < 80):
         raise SystemExit(f"game area is not blue: {game}")
-    bright = 0
-    for y in range(730, 860):
-        for x in range(200, 880, 4):
-            red, green, blue = pixel(speech, width, x, y)
-            if red > 210 and green > 180:
-                bright += 1
-    quiet = 0
-    for y in range(730, 860):
-        for x in range(200, 880, 4):
-            red, green, blue = pixel(early, width, x, y)
-            if red > 210 and green > 180:
-                quiet += 1
-    if bright < 20 or bright <= quiet:
-        raise SystemExit(f"subtitles not burned bright={bright} quiet={quiet}")
+    hook_yellow = _yellow_title(hook, width)
+    later_yellow = _yellow_title(later, width)
+    if hook_yellow < 30 or hook_yellow < later_yellow:
+        raise SystemExit(f"hook title missing hook={hook_yellow} later={later_yellow}")
     green = 0
     other = 0
     samples = 0
-    for y in range(1150, 1750, 6):
+    for y in range(1500, 1880, 6):
         for x in range(200, 880, 6):
             red, green_c, blue = pixel(end, width, x, y)
             samples += 1
@@ -164,9 +173,9 @@ def assert_synthetic_picture(ffmpeg: str, path: Path, shot: Path) -> None:
                 green += 1
             elif red > 170 or green_c > 170:
                 other += 1
-    if green > samples * 0.15 or other < 30:
+    if green > samples * 0.15 or other < 20:
         raise SystemExit(f"overlay chroma failed green={green} other={other} samples={samples}")
-    print(f"synthetic ok subs={bright} overlay_other={other} green={green}")
+    print(f"synthetic ok title={hook_yellow} overlay_other={other} green={green}")
 
 
 def render_twitch(ffmpeg: str, settings, work: Path) -> None:

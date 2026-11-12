@@ -27,6 +27,17 @@ YT_NO_LOGIN_ERROR = "Нет входа в YouTube 🔑"
 YT_LOGIN_EXPIRED = "Вход YouTube протух 🔑"
 YT_NO_ID = "YouTube не вернул id 🤷"
 DONE = "Готово ✅"
+SHOOT = "Снять ✅"
+EDIT_TITLE_BUTTON = "Название ✏️"
+EDIT_HOOK_BUTTON = "Хук 🎬"
+APPROVE_TITLE = "Напиши название, 3–8 слов ✏️"
+APPROVE_HOOK = "Напиши секунду хука внутри куска 🎬"
+APPROVE_BAD_TITLE = "Нужно от 3 до 8 слов ✏️"
+APPROVE_BAD_HOOK = "Не понял секунду хука 🎬"
+APPROVE_TIMEOUT = "Ждал решение слишком долго ⏳"
+FRAME_HOOK = "Хук 🎬"
+FRAME_MIDDLE = "Середина 👀"
+FRAME_END = "Конец 🏁"
 RESTART = "🔄 Перезапустить"
 RESTARTED = "Запускаю снова 🔄"
 ALREADY_RUNNING = "Уже идёт ⏳"
@@ -81,7 +92,7 @@ def crop_prompt(channel: str, width: int, height: int, guess: str | None = None)
         name = name[0].upper() + name[1:]
     head = f"{name} {width}×{height}".strip()
     if not guess:
-        return f"{head}\nНапиши кроп: x y w h 📐"
+        return f"{head}\nНапиши кроп лица без чата: x y w h 📐"
     return f"{head}\n{guess} 📐"
 
 

@@ -6,8 +6,8 @@ from clipmaker.subs import (
     chunk_words,
     dialogue_spans,
     quote_from_words,
+    split_lines,
 )
-
 
 CASES = {
     "fuck": "***",
@@ -94,6 +94,20 @@ def test_ass_karaoke_censor_and_timing():
     for (start, end), (next_start, _next_end) in zip(times, times[1:]):
         assert start <= end
         assert end <= next_start
+
+
+def test_hook_lines_sit_lower_and_later_lines_use_the_seam():
+    words = [
+        Word(0.2, 0.5, "hook"),
+        Word(0.5, 0.8, "line"),
+        Word(3.4, 3.7, "later"),
+        Word(3.7, 4.0, "line"),
+    ]
+    ass = build_caption_ass(words, "demo", 5.0)
+    hook = [line for line in ass.splitlines() if line.startswith("Dialogue:") and ",0,0,816,," in line]
+    later = [line for line in ass.splitlines() if line.startswith("Dialogue:") and ",0,0,0,," in line]
+    assert hook and later
+    assert split_lines(["into", "the", "fire"])[-1][-1] != "the"
 
 
 def test_quote_is_censored_and_short():

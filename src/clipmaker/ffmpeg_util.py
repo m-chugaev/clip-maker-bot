@@ -133,7 +133,7 @@ def run_ffmpeg(
             detail = _tail(stderr)
             logger.warning("ffmpeg failed: %s", (stderr or "")[-2000:])
             raise ClipError(detail or "ffmpeg")
-        return
+        return stderr or ""
     stderr_parts: list[str] = []
 
     def _read_stderr() -> None:
@@ -168,6 +168,7 @@ def run_ffmpeg(
         detail = _tail("".join(stderr_parts))
         logger.warning("ffmpeg failed: %s", "".join(stderr_parts)[-2000:])
         raise ClipError(detail or "ffmpeg")
+    return "".join(stderr_parts)
 
 
 def extract_pcm(ffmpeg: str, source: Path, start: float, duration: float) -> tuple[bytes, float]:
