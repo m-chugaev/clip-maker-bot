@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -17,7 +18,6 @@ END_CARD_SECONDS = 6.2
 MAX_OUTPUT_SECONDS = 50.0
 PUNCH_GAPS = (2.4, 3.6, 2.7, 3.3, 2.2, 3.8, 2.9, 3.4)
 PUNCH_ZOOMS = (1.12, 1.10, 1.12, 1.11, 1.10)
-_TITLE_STOP = {"the", "a", "an", "of"}
 
 
 @dataclass(frozen=True)
@@ -113,27 +113,139 @@ def fit_length(
     return [(item_start, item_end) for item_start, item_end in kept if item_end - item_start > 0.04]
 
 
-def pick_hook(words: list[Word], duration: float, window: float = HOOK_SECONDS) -> tuple[float, float]:
+_DANGLING = {
+    "a",
+    "an",
+    "the",
+    "of",
+    "to",
+    "at",
+    "in",
+    "on",
+    "for",
+    "and",
+    "or",
+    "but",
+    "with",
+    "from",
+    "my",
+    "your",
+    "his",
+    "her",
+    "its",
+    "this",
+    "that",
+    "i",
+    "is",
+    "are",
+    "was",
+    "be",
+    "if",
+    "as",
+    "by",
+    "into",
+    "it",
+}
+_FILLERS = {
+    "okay",
+    "ok",
+    "um",
+    "uh",
+    "uhm",
+    "so",
+    "well",
+    "yeah",
+    "hey",
+    "hi",
+    "hello",
+    "like",
+    "alright",
+    "right",
+    "wait",
+}
+_POWER = {
+    "nobody",
+    "never",
+    "always",
+    "worst",
+    "best",
+    "only",
+    "almost",
+    "died",
+    "dead",
+    "fire",
+    "failed",
+    "broke",
+    "ruined",
+    "instantly",
+    "seconds",
+}
+
+
+def energy_track(pcm: np.ndarray, sample_rate: int = 16000, hop: float = 0.25) -> list[tuple[float, float]]:
+    if pcm.size == 0 or sample_rate <= 0:
+        return []
+    step = max(1, int(hop * sample_rate))
+    tracks: list[tuple[float, float]] = []
+    for offset in range(0, int(pcm.size), step):
+        chunk = pcm[offset : offset + step]
+        if chunk.size == 0:
+            continue
+        samples = chunk.astype(np.float64)
+        rms = float(np.sqrt(np.mean(np.square(samples))))
+        tracks.append((offset / sample_rate, rms))
+    return tracks
+
+
+def _speech_score(words: list[Word], start: float, end: float) -> float:
+    score = 0.0
+    for word in words:
+        mid = (word.start + word.end) / 2
+        if start <= mid <= end:
+            score += 1.0
+            if any(mark in word.word for mark in "!?"):
+                score += 2.0
+            token = clean_word(word.word)
+            if token and censor_word(token) != token:
+                score += 1.5
+    return score
+
+
+def _loud_score(energy: list[tuple[float, float]], start: float, end: float, scale: float) -> float:
+    if scale <= 1e-8:
+        return 0.0
+    samples = [rms for moment, rms in energy if start <= moment <= end]
+    if not samples:
+        return 0.0
+    peak = max(samples) / scale
+    mean = (sum(samples) / len(samples)) / scale
+    return peak * 16.0 + mean * 2.0
+
+
+def pick_hook(
+    words: list[Word],
+    duration: float,
+    window: float = HOOK_SECONDS,
+    energy: list[tuple[float, float]] | None = None,
+) -> tuple[float, float]:
     duration = max(0.0, float(duration))
     if duration <= window:
         return (0.0, duration)
-    if not words:
+    levels = list(energy or [])
+    if not words and not levels:
         start = max(0.0, duration - window)
         return (start, start + window)
+    scale = max((rms for _moment, rms in levels), default=0.0)
     best_start = 0.0
     best_score = -1.0
     start = 0.0
     while start <= duration - window + 1e-6:
-        score = start / duration
-        for word in words:
-            mid = (word.start + word.end) / 2
-            if start <= mid <= start + window:
-                score += 1.0
-                if any(mark in word.word for mark in "!?"):
-                    score += 2.0
-                token = clean_word(word.word)
-                if token and censor_word(token) != token:
-                    score += 1.5
+        speech = _speech_score(words, start, start + window)
+        if levels:
+            score = speech * 0.5 + _loud_score(levels, start, start + window, scale)
+            score += (start / duration) * 0.01
+        else:
+            score = start / duration + speech
         if score > best_score:
             best_score = score
             best_start = start
@@ -159,13 +271,44 @@ def _phrases(words: list[Word]) -> list[list[str]]:
     return groups
 
 
-def _title_from(tokens: list[str]) -> str:
-    chosen = list(tokens[:8])
-    while len(chosen) > 3 and chosen[-1].strip(".,!?").casefold() in _TITLE_STOP:
-        chosen.pop()
-    if len(chosen) < 3:
-        return "WHAT JUST HAPPENED"
-    return " ".join(chosen).upper().replace("<", "").replace(">", "")
+def _core(token: str) -> str:
+    return token.strip(".,!?;:\"'“”").casefold()
+
+
+def _contains_slice(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    return any(haystack[index : index + width] == needle for index in range(len(haystack) - width + 1))
+
+
+def trim_clause(tokens: list[str]) -> list[str]:
+    cleaned = [token.strip() for token in tokens if token.strip()]
+    while cleaned and _core(cleaned[0]) in _FILLERS:
+        cleaned.pop(0)
+    while cleaned and _core(cleaned[-1]) in _DANGLING:
+        cleaned.pop()
+    if len(cleaned) > 8:
+        cleaned = cleaned[-8:]
+        while cleaned and (_core(cleaned[0]) in _FILLERS or _core(cleaned[0]) in _DANGLING):
+            cleaned.pop(0)
+        while cleaned and _core(cleaned[-1]) in _DANGLING:
+            cleaned.pop()
+    if cleaned:
+        cleaned[-1] = cleaned[-1].rstrip(",;:")
+        if not _core(cleaned[-1]):
+            cleaned.pop()
+    return cleaned
+
+
+def _clause_title(tokens: list[str], first: str) -> str | None:
+    chosen = trim_clause(tokens)
+    if not 3 <= len(chosen) <= 8:
+        return None
+    title = " ".join(chosen).upper().replace("<", "").replace(">", "")
+    if not title or title.casefold() == first:
+        return None
+    return title
 
 
 def hook_title(words: list[Word]) -> str:
@@ -174,18 +317,87 @@ def hook_title(words: list[Word]) -> str:
         return "WHAT JUST HAPPENED"
     first = " ".join(phrases[0]).casefold()
     for phrase in phrases[1:]:
-        if " ".join(phrase).casefold() == first or len(phrase) < 3:
-            continue
-        title = _title_from(phrase)
-        if title.casefold() != first:
+        title = _clause_title(phrase, first)
+        if title:
             return title
     flat = [token for phrase in phrases for token in phrase]
-    tail = flat[max(1, len(flat) // 2) :]
-    if len(tail) >= 3 and " ".join(tail[:8]).casefold() != first:
-        return _title_from(tail)
-    if len(flat) >= 6 and " ".join(flat[3:9]).casefold() != first:
-        return _title_from(flat[3:9])
+    for candidate in (flat[max(1, len(flat) // 2) :], flat[3:]):
+        title = _clause_title(candidate, first)
+        if title and title.casefold() != first:
+            return title
     return "WHAT JUST HAPPENED"
+
+
+def transcript_cores(words: list[Word]) -> list[str]:
+    return [_core(token) for phrase in _phrases(words) for token in phrase]
+
+
+def first_spoken_line(words: list[Word]) -> str:
+    phrases = _phrases(words)
+    if not phrases:
+        return ""
+    return " ".join(phrases[0])
+
+
+def accepts_title(title: str, words: list[Word]) -> str | None:
+    normalized = normalize_title(title)
+    if not normalized:
+        return None
+    parts = normalized.split()
+    if _core(parts[0]) in _FILLERS or _core(parts[-1]) in _DANGLING:
+        return None
+    cores = [_core(part) for part in parts]
+    spoken = transcript_cores(words)
+    if _contains_slice(spoken, cores):
+        return None
+    first = [_core(token) for token in first_spoken_line(words).split()]
+    if first and (cores == first or _contains_slice(first, cores) or _contains_slice(cores, first)):
+        return None
+    return normalized
+
+
+def score_title(title: str) -> float:
+    parts = title.split()
+    score = 3.0 - abs(len(parts) - 5)
+    if any(any(ch.isdigit() for ch in part) for part in parts):
+        score += 2.0
+    score += sum(1.0 for part in parts if _core(part) in _POWER)
+    return score
+
+
+def best_title(candidates: list[str], words: list[Word]) -> str | None:
+    chosen: str | None = None
+    chosen_score = -1.0
+    for candidate in candidates:
+        accepted = accepts_title(candidate, words)
+        if not accepted:
+            continue
+        score = score_title(accepted)
+        if chosen is None or score > chosen_score:
+            chosen = accepted
+            chosen_score = score
+    return chosen
+
+
+def parse_title_response(content: str) -> list[str]:
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?", "", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"```$", "", text).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+    raw: list = []
+    if isinstance(data, dict):
+        raw = data.get("titles") if isinstance(data.get("titles"), list) else []
+    elif isinstance(data, list):
+        raw = data
+    titles = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            titles.append(item.strip())
+    return titles[:8]
 
 
 def normalize_title(text: str) -> str | None:
@@ -270,9 +482,13 @@ def build_segments(hook: tuple[float, float], keeps: list[tuple[float, float]]) 
     return _apply_face(segments)
 
 
-def plan_edit(words: list[Word], duration: float) -> EditPlan:
+def plan_edit(
+    words: list[Word],
+    duration: float,
+    energy: list[tuple[float, float]] | None = None,
+) -> EditPlan:
     duration = max(0.0, float(duration))
-    hook = pick_hook(words, duration)
+    hook = pick_hook(words, duration, energy=energy)
     keeps = fit_length(cut_pauses(words, duration), hook_len=hook[1] - hook[0])
     if not keeps and duration > 0:
         keeps = [(max(0.0, duration - min(duration, 3.0)), duration)]

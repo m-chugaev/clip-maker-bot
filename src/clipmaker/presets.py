@@ -70,15 +70,21 @@ class UserPrefs:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._overlay: dict[str, bool] = {}
+        self._hookcheck: dict[str, bool] = {}
         self.load()
 
     def load(self) -> None:
         if not self.path.is_file():
             self._overlay = {}
+            self._hookcheck = {}
             return
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         overlay = raw.get("overlay") if isinstance(raw, dict) else None
+        hookcheck = raw.get("hookcheck") if isinstance(raw, dict) else None
         self._overlay = {str(key): bool(value) for key, value in (overlay or {}).items()}
+        self._hookcheck = (
+            {str(key): bool(value) for key, value in hookcheck.items()} if isinstance(hookcheck, dict) else {}
+        )
 
     def overlay(self, user_id: int) -> bool | None:
         key = str(user_id)
@@ -90,9 +96,19 @@ class UserPrefs:
         self._overlay[str(user_id)] = enabled
         self._write()
 
+    def hookcheck(self, user_id: int) -> bool | None:
+        key = str(user_id)
+        if key not in self._hookcheck:
+            return None
+        return self._hookcheck[key]
+
+    def set_hookcheck(self, user_id: int, enabled: bool) -> None:
+        self._hookcheck[str(user_id)] = enabled
+        self._write()
+
     def _write(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"overlay": self._overlay}
+        payload = {"overlay": self._overlay, "hookcheck": self._hookcheck}
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(self.path)
@@ -104,3 +120,7 @@ def resolve_overlay(message_flag: bool | None, user_pref: bool | None, default: 
     if user_pref is not None:
         return user_pref
     return default
+
+
+def resolve_hookcheck(user_pref: bool | None) -> bool:
+    return bool(user_pref)

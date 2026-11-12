@@ -2,10 +2,15 @@ from pathlib import Path
 
 import pytest
 
-from clipmaker.config import load_settings, parse_allowed_user_ids, parse_bool, parse_env_file
+from clipmaker.config import (
+    load_settings,
+    parse_allowed_user_ids,
+    parse_bool,
+    parse_env_file,
+)
 from clipmaker.errors import ConfigError
-from clipmaker.presets import PresetStore, UserPrefs, resolve_overlay
 from clipmaker.graph import Crop
+from clipmaker.presets import PresetStore, UserPrefs, resolve_hookcheck, resolve_overlay
 
 
 def test_allowed_ids_int_csv_and_json():
@@ -115,3 +120,25 @@ def test_presets_and_overlay_preference(tmp_path: Path):
     assert resolve_overlay(None, True, False) is True
     assert resolve_overlay(False, True, True) is False
     assert resolve_overlay(None, None, False) is False
+
+
+def test_hookcheck_is_off_until_toggled(tmp_path: Path):
+    path = tmp_path / "prefs.json"
+    path.write_text('{"overlay": {"3": true}}\n', encoding="utf-8")
+    prefs = UserPrefs(path)
+    assert prefs.overlay(3) is True
+    assert prefs.hookcheck(3) is None
+    assert resolve_hookcheck(None) is False
+    assert resolve_hookcheck(False) is False
+    assert resolve_hookcheck(True) is True
+    prefs.set_hookcheck(3, True)
+    prefs.set_overlay(9, False)
+    again = UserPrefs(path)
+    assert again.hookcheck(3) is True
+    assert again.overlay(3) is True
+    assert again.overlay(9) is False
+    again.set_hookcheck(3, False)
+    stored = UserPrefs(path)
+    assert stored.hookcheck(3) is False
+    assert resolve_hookcheck(stored.hookcheck(3)) is False
+    assert stored.overlay(9) is False

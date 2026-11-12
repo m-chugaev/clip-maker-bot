@@ -51,7 +51,13 @@ from clipmaker.jobs import (
     restart_callback,
 )
 from clipmaker.pipeline import ClipSpec, prepare_clip, render_source
-from clipmaker.presets import PresetStore, UserPrefs, normalize_login, resolve_overlay
+from clipmaker.presets import (
+    PresetStore,
+    UserPrefs,
+    normalize_login,
+    resolve_hookcheck,
+    resolve_overlay,
+)
 from clipmaker.progress import ChatEditGate, format_done, format_failure, format_status
 from clipmaker.queue import JobQueue
 from clipmaker.suggest import (
@@ -387,6 +393,7 @@ class BotApp:
         self.router.message.register(self.on_nocam, Command("nocam"))
         self.router.message.register(self.on_presets, Command("presets"))
         self.router.message.register(self.on_overlay, Command("overlay"))
+        self.router.message.register(self.on_hookcheck, Command("hookcheck"))
         self.router.message.register(self.on_text, F.text)
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
@@ -479,6 +486,20 @@ class BotApp:
             return
         self.prefs.set_overlay(message.from_user.id, enabled)
         await message.answer(text.OVERLAY_ON if enabled else text.OVERLAY_OFF)
+
+    async def on_hookcheck(self, message: Message, command: CommandObject) -> None:
+        if not await self._allowed(message):
+            return
+        arg = (command.args or "").strip().lower()
+        if arg in {"on", "1", "да", "вкл"}:
+            enabled = True
+        elif arg in {"off", "0", "нет", "выкл"}:
+            enabled = False
+        else:
+            await message.answer(text.HOOKCHECK_USAGE)
+            return
+        self.prefs.set_hookcheck(message.from_user.id, enabled)
+        await message.answer(text.HOOKCHECK_ON if enabled else text.HOOKCHECK_OFF)
 
     async def on_crop(self, message: Message, command: CommandObject) -> None:
         if not await self._allowed(message):
@@ -1132,14 +1153,17 @@ class BotApp:
             if user_id is None:
                 raise ClipError("нет сессии")
             prepared = await asyncio.to_thread(prepare_clip, spec, self.settings, work, self.ffmpeg, on_stage)
-            plan = await self._approve_edit(
-                user_id,
-                chat_id,
-                generation,
-                prepared.plan,
-                prepared.duration,
-                status,
-            )
+            if resolve_hookcheck(self.prefs.hookcheck(user_id)):
+                plan = await self._approve_edit(
+                    user_id,
+                    chat_id,
+                    generation,
+                    prepared.plan,
+                    prepared.duration,
+                    status,
+                )
+            else:
+                plan = prepared.plan
             if plan is not None:
                 path = await asyncio.to_thread(
                     render_source,
