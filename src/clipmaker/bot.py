@@ -21,6 +21,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
@@ -50,13 +51,14 @@ from clipmaker.jobs import (
     parse_restart,
     restart_callback,
 )
-from clipmaker.pipeline import ClipSpec, prepare_clip, render_source
+from clipmaker.pipeline import ClipSpec, inspect_qa_frames, prepare_clip, render_source
 from clipmaker.presets import (
     PresetStore,
     UserPrefs,
     normalize_login,
     resolve_hookcheck,
     resolve_overlay,
+    resolve_qaframes,
 )
 from clipmaker.progress import ChatEditGate, format_done, format_failure, format_status
 from clipmaker.queue import JobQueue
@@ -105,6 +107,54 @@ from clipmaker.youtube import (
 )
 
 logger = logging.getLogger(__name__)
+
+_QA_CAPTIONS = {
+    "qa-hook.jpg": text.FRAME_HOOK,
+    "qa-middle.jpg": text.FRAME_MIDDLE,
+    "qa-end.jpg": text.FRAME_END,
+}
+
+
+async def publish_finished(
+    bot: Bot,
+    chat_id: int,
+    video: Path,
+    *,
+    caption: str,
+    duration: int,
+    markup: InlineKeyboardMarkup | None,
+) -> Message:
+    return await bot.send_video(
+        chat_id,
+        FSInputFile(video),
+        caption=caption,
+        width=1080,
+        height=1920,
+        supports_streaming=True,
+        duration=duration,
+        reply_markup=markup,
+    )
+
+
+async def deliver_qa_frames(bot: Bot, chat_id: int, frames: list[Path], *, send_frames: bool) -> None:
+    if not send_frames or not frames:
+        return
+    try:
+        await _send_qa_album(bot, chat_id, frames)
+    except Exception:
+        logger.warning("qa frame send failed", exc_info=True)
+
+
+async def _send_qa_album(bot: Bot, chat_id: int, frames: list[Path]) -> None:
+    if len(frames) == 1:
+        path = frames[0]
+        await bot.send_photo(chat_id, FSInputFile(path), caption=_QA_CAPTIONS.get(path.name, text.FRAME_HOOK))
+        return
+    media = [
+        InputMediaPhoto(media=FSInputFile(path), caption=_QA_CAPTIONS.get(path.name, text.FRAME_HOOK))
+        for path in frames
+    ]
+    await bot.send_media_group(chat_id, media)
 
 
 @dataclass
@@ -394,6 +444,7 @@ class BotApp:
         self.router.message.register(self.on_presets, Command("presets"))
         self.router.message.register(self.on_overlay, Command("overlay"))
         self.router.message.register(self.on_hookcheck, Command("hookcheck"))
+        self.router.message.register(self.on_qaframes, Command("qaframes"))
         self.router.message.register(self.on_text, F.text)
         self.router.callback_query.register(self.on_moment, F.data.startswith("mom:"))
         self.router.callback_query.register(self.on_crop_choice, F.data.startswith("crop:"))
@@ -500,6 +551,20 @@ class BotApp:
             return
         self.prefs.set_hookcheck(message.from_user.id, enabled)
         await message.answer(text.HOOKCHECK_ON if enabled else text.HOOKCHECK_OFF)
+
+    async def on_qaframes(self, message: Message, command: CommandObject) -> None:
+        if not await self._allowed(message):
+            return
+        arg = (command.args or "").strip().lower()
+        if arg in {"on", "1", "да", "вкл"}:
+            enabled = True
+        elif arg in {"off", "0", "нет", "выкл"}:
+            enabled = False
+        else:
+            await message.answer(text.QAFRAMES_USAGE)
+            return
+        self.prefs.set_qaframes(message.from_user.id, enabled)
+        await message.answer(text.QAFRAMES_ON if enabled else text.QAFRAMES_OFF)
 
     async def on_crop(self, message: Message, command: CommandObject) -> None:
         if not await self._allowed(message):
@@ -1186,29 +1251,20 @@ class BotApp:
                 )
                 if status is not None:
                     await status.edit("upload", None)
-                for caption, name in (
-                    (text.FRAME_HOOK, "qa-hook.jpg"),
-                    (text.FRAME_MIDDLE, "qa-middle.jpg"),
-                    (text.FRAME_END, "qa-end.jpg"),
-                ):
-                    frame = work / name
-                    if not frame.is_file():
-                        continue
-                    try:
-                        await self.bot.send_photo(chat_id, FSInputFile(frame), caption=caption)
-                    except Exception:
-                        logger.warning("qa frame send failed", exc_info=True)
+                try:
+                    frames = inspect_qa_frames(work)
+                except Exception:
+                    logger.warning("qa frame check failed", exc_info=True)
+                    frames = []
                 caption = text.say(f"{spec.channel} {format_hms(spec.start)}–{format_hms(spec.end)}", emoji="🎬")
                 markup = _yt_ask_keyboard() if self._youtube_configured() else None
-                sent = await self.bot.send_video(
+                sent = await publish_finished(
+                    self.bot,
                     chat_id,
-                    FSInputFile(path),
+                    path,
                     caption=caption,
-                    width=1080,
-                    height=1920,
-                    supports_streaming=True,
                     duration=max(1, int(round(plan.duration))),
-                    reply_markup=markup,
+                    markup=markup,
                 )
                 if status is not None and not status.closed:
                     await status.finish()
@@ -1231,6 +1287,12 @@ class BotApp:
                                 message_id=sent.message_id,
                                 reply_markup=None,
                             )
+                await deliver_qa_frames(
+                    self.bot,
+                    chat_id,
+                    frames,
+                    send_frames=resolve_qaframes(self.prefs.qaframes(user_id)),
+                )
         except Exception as exc:
             logger.exception("render failed")
             error = exc

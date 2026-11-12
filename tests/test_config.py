@@ -10,7 +10,13 @@ from clipmaker.config import (
 )
 from clipmaker.errors import ConfigError
 from clipmaker.graph import Crop
-from clipmaker.presets import PresetStore, UserPrefs, resolve_hookcheck, resolve_overlay
+from clipmaker.presets import (
+    PresetStore,
+    UserPrefs,
+    resolve_hookcheck,
+    resolve_overlay,
+    resolve_qaframes,
+)
 
 
 def test_allowed_ids_int_csv_and_json():
@@ -142,3 +148,25 @@ def test_hookcheck_is_off_until_toggled(tmp_path: Path):
     assert stored.hookcheck(3) is False
     assert resolve_hookcheck(stored.hookcheck(3)) is False
     assert stored.overlay(9) is False
+
+
+def test_qaframes_is_off_until_toggled(tmp_path: Path):
+    path = tmp_path / "prefs.json"
+    path.write_text('{"overlay": {"3": true}, "hookcheck": {"3": true}}\n', encoding="utf-8")
+    prefs = UserPrefs(path)
+    assert prefs.qaframes(3) is None
+    assert resolve_qaframes(None) is False
+    assert resolve_qaframes(False) is False
+    assert resolve_qaframes(True) is True
+    prefs.set_qaframes(3, True)
+    again = UserPrefs(path)
+    assert again.qaframes(3) is True
+    assert again.overlay(3) is True
+    assert again.hookcheck(3) is True
+    again.set_overlay(3, False)
+    stored = UserPrefs(path)
+    assert stored.qaframes(3) is True
+    assert stored.hookcheck(3) is True
+    assert stored.overlay(3) is False
+    stored.set_qaframes(3, False)
+    assert resolve_qaframes(UserPrefs(path).qaframes(3)) is False
