@@ -11,6 +11,7 @@ from clipmaker.edit import (
     EditPlan,
     Segment,
     drop_silent,
+    energy_track,
     levels_for,
     loudnorm_filter,
     map_words,
@@ -21,6 +22,7 @@ from clipmaker.edit import (
     shift_segments,
     skipped_spans,
     snap_words,
+    with_title,
 )
 from clipmaker.errors import ClipError
 from clipmaker.ffmpeg_util import extract_frame, extract_pcm, probe_media, run_ffmpeg
@@ -34,6 +36,7 @@ from clipmaker.graph import (
 from clipmaker.overlay import detect_content_crop
 from clipmaker.subs import Word, build_caption_ass
 from clipmaker.titlecard import render_title_png
+from clipmaker.titles import llm_hook_title
 from clipmaker.transcribe import pcm_from_s16le, transcribe_pcm
 
 logger = logging.getLogger(__name__)
@@ -151,9 +154,16 @@ def _filter_rows(segments: list[Segment]) -> list[tuple[str, float, float, float
     ]
 
 
-def _transcribe_span(ffmpeg: str, source: Path, start: float, duration: float, settings: Settings) -> list[Word]:
+def _listen(
+    ffmpeg: str,
+    source: Path,
+    start: float,
+    duration: float,
+    settings: Settings,
+) -> tuple[list[Word], list[tuple[float, float]]]:
     raw, _seconds = extract_pcm(ffmpeg, source, start, duration)
-    return transcribe_pcm(pcm_from_s16le(raw), settings)
+    pcm = pcm_from_s16le(raw)
+    return transcribe_pcm(pcm, settings), energy_track(pcm)
 
 
 def _retimed_words(
@@ -295,14 +305,19 @@ def render_source(
     work.mkdir(parents=True, exist_ok=True)
     _require_fonts(settings)
     source_words = words
+    energy: list[tuple[float, float]] | None = None
     if source_words is None and plan is None:
         if not has_audio:
             source_words = []
+            energy = []
         else:
             _stage(on_stage, "speech", None)
-            source_words = _transcribe_span(ffmpeg, source, trim_start, duration, settings)
+            source_words, energy = _listen(ffmpeg, source, trim_start, duration, settings)
     if plan is None:
-        plan = plan_edit(source_words or [], duration)
+        plan = with_title(
+            plan_edit(source_words or [], duration, energy=energy),
+            llm_hook_title(source_words or [], settings, channel=title or ""),
+        )
     if retime is None:
         retime = words is None
     piece_segments = list(plan.segments)
@@ -432,11 +447,16 @@ def prepare_clip(
     )
     _stage(on_stage, "download", 100)
     info = probe_media(ffmpeg, section.path)
+    energy: list[tuple[float, float]] = []
     if info.has_audio:
         _stage(on_stage, "speech", None)
-        words = _transcribe_span(ffmpeg, section.path, section.trim_start, section.duration, settings)
+        words, energy = _listen(ffmpeg, section.path, section.trim_start, section.duration, settings)
     else:
         words = []
+    plan = with_title(
+        plan_edit(words, section.duration, energy=energy),
+        llm_hook_title(words, settings, channel=spec.channel),
+    )
     return PreparedClip(
         source=section.path,
         src_w=info.width,
@@ -445,7 +465,7 @@ def prepare_clip(
         trim_start=section.trim_start,
         duration=section.duration,
         words=words,
-        plan=plan_edit(words, section.duration),
+        plan=plan,
     )
 
 

@@ -11,6 +11,9 @@ PRESETS_EMPTY = "Пресетов пока нет 📭"
 OVERLAY_ON = "Оверлей включён ✅"
 OVERLAY_OFF = "Оверлей выключен 🚫"
 OVERLAY_USAGE = "Напиши +оверлей или -оверлей 🎬"
+HOOKCHECK_ON = "Проверка хука включена ✅"
+HOOKCHECK_OFF = "Проверка хука выключена 🚫"
+HOOKCHECK_USAGE = "Напиши /hookcheck on или off 🎬"
 PICK = "Выбери момент 👇"
 NONE_SELECTED = "Ничего не выбрано 🤷"
 NO_MORE = "Дальше ничего нет 📭"
@@ -53,6 +56,7 @@ HELP = (
     "Кроп: x y w h 📐\n"
     "/nocam — без вебки 🎥\n"
     "+оверлей / -оверлей 🔔\n"
+    "/hookcheck — проверка хука 🎬\n"
     "/youtube — вход ▶️"
 )
 

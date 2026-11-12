@@ -1,9 +1,14 @@
+import numpy as np
+
 from clipmaker.edit import (
+    accepts_title,
+    best_title,
     build_description,
     build_segments,
     build_tags,
     cut_pauses,
     drop_silent,
+    energy_track,
     fit_length,
     hook_title,
     loudnorm_filter,
@@ -12,7 +17,9 @@ from clipmaker.edit import (
     parse_loudnorm,
     pick_hook,
     plan_edit,
+    score_title,
     snap_words,
+    trim_clause,
 )
 from clipmaker.subs import Word, censor_word, split_lines
 
@@ -90,6 +97,66 @@ def test_punch_schedule_is_uneven_and_ends_on_the_face():
     plan = plan_edit(_words((0.2, 0.4, "go"), (0.5, 0.7, "now"), (0.8, 1.0, "please")), 10)
     assert plan.duration < 25
     assert pick_hook([], 10) == (7.0, 10.0)
+
+
+def test_fallback_title_trims_to_a_whole_clause():
+    road = _words(
+        (0.0, 0.2, "hello"),
+        (0.2, 0.4, "there"),
+        (1.2, 1.4, "might"),
+        (1.4, 1.6, "have"),
+        (1.6, 1.8, "a"),
+        (1.8, 2.0, "problem"),
+        (2.0, 2.2, "with"),
+        (2.2, 2.4, "road"),
+        (2.4, 2.6, "rage"),
+        (2.6, 2.8, "I"),
+    )
+    assert hook_title(road) == "MIGHT HAVE A PROBLEM WITH ROAD RAGE"
+    fault = _words(
+        (0.0, 0.2, "hello"),
+        (0.2, 0.4, "there"),
+        (1.2, 1.4, "okay,"),
+        (1.4, 1.6, "this"),
+        (1.6, 1.8, "is"),
+        (1.8, 2.0, "not"),
+        (2.0, 2.2, "my"),
+        (2.2, 2.4, "fault"),
+        (2.4, 2.6, "at"),
+        (2.6, 2.8, "this"),
+    )
+    assert hook_title(fault) == "THIS IS NOT MY FAULT"
+    assert trim_clause(["um", "he", "walked", "into", "the"]) == ["he", "walked"]
+    assert accepts_title("MIGHT HAVE A PROBLEM WITH ROAD RAGE I", road) is None
+    assert accepts_title("OKAY, THIS IS NOT MY FAULT AT THIS", fault) is None
+    assert accepts_title("HE WALKED INTO THE FIRE", road) == "HE WALKED INTO THE FIRE"
+    assert accepts_title("SOMETHING WENT WRONG AT", road) is None
+    fresh = best_title(
+        [
+            "MIGHT HAVE A PROBLEM WITH ROAD RAGE I",
+            "HE WALKED INTO THE FIRE",
+            "LOST IT IN 3 SECONDS",
+        ],
+        road,
+    )
+    assert fresh == "LOST IT IN 3 SECONDS"
+    assert score_title("LOST IT IN 3 SECONDS") > score_title("HE WALKED INTO THE FIRE")
+
+
+def test_hook_lands_on_the_loud_peak():
+    words = [Word(index * 0.14, index * 0.14 + 0.12, "talk") for index in range(20)]
+    words.append(Word(7.0, 7.2, "no"))
+    energy = [(index * 0.25, 0.02) for index in range(40)]
+    energy = [(moment, 1.0 if abs(moment - 7.0) < 1e-6 else level) for moment, level in energy]
+    start, end = pick_hook(words, 10.0, energy=energy)
+    assert start <= 7.0 <= end
+    assert start >= 4.0
+    quiet, _quiet_end = pick_hook(words, 10.0)
+    assert quiet < 1.0
+    pcm = np.zeros(16000, dtype=np.float32)
+    pcm[8000:8400] = 0.8
+    track = energy_track(pcm, 16000, 0.25)
+    assert max(track, key=lambda item: item[1])[0] == 0.5
 
 
 def test_silence_hallucinations_drop_and_cuts_snap():
