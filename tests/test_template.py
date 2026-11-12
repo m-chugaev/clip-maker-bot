@@ -62,7 +62,7 @@ def test_template_graph_has_the_hook_flash_and_ending():
 
 def test_title_png_sits_on_the_seam(tmp_path: Path):
     font = Path("assets/fonts/Bangers-Regular.ttf")
-    dest = tmp_path / "hook.png"
+    dest = tmp_path / "hook.tiff"
     render_title_png("HE WALKED INTO THE FIRE", dest, font)
     from PIL import Image
 
@@ -119,7 +119,7 @@ def test_template_renders_a_short_stack(tmp_path: Path):
         Word(1.55, 1.90, "fine"),
     ]
     plan = plan_edit(words, 4)
-    title = tmp_path / "hook.png"
+    title = tmp_path / "hook.tiff"
     render_title_png(plan.title, title, Path("assets/fonts/Bangers-Regular.ttf"))
     graph = build_template_graph(
         src_w=1920,
