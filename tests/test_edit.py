@@ -71,9 +71,11 @@ def test_hook_title_does_not_repeat_the_opening():
     title = hook_title(words)
     assert title == "HE WALKED INTO THE FIRE"
     assert title.casefold() != "hello there friend"
-    assert normalize_title("he walked in") == "HE WALKED IN"
+    assert normalize_title("he walked home") == "HE WALKED HOME"
+    assert normalize_title("he <walked> home") == "HE WALKED HOME"
     assert normalize_title("no") is None
-    assert "<" not in (normalize_title("he <walked> in") or "")
+    assert normalize_title("road rage I") is None
+    assert normalize_title("he walked in") is None
     assert parse_hook_offset("0:03", 10) == 3
     assert parse_hook_offset("12", 10) is None
 
@@ -112,7 +114,7 @@ def test_fallback_title_trims_to_a_whole_clause():
         (2.4, 2.6, "rage"),
         (2.6, 2.8, "I"),
     )
-    assert hook_title(road) == "MIGHT HAVE A PROBLEM WITH ROAD RAGE"
+    assert hook_title(road) == "PROBLEM WITH ROAD RAGE"
     fault = _words(
         (0.0, 0.2, "hello"),
         (0.2, 0.4, "there"),
@@ -128,6 +130,9 @@ def test_fallback_title_trims_to_a_whole_clause():
     assert hook_title(fault) == "THIS IS NOT MY FAULT"
     assert trim_clause(["um", "he", "walked", "into", "the"]) == ["he", "walked"]
     assert accepts_title("MIGHT HAVE A PROBLEM WITH ROAD RAGE I", road) is None
+    assert accepts_title("ROAD RAGE I", road) is None
+    assert normalize_title("might have a problem with everything") == "MIGHT HAVE A PROBLEM WITH EVERYTHING"
+    assert accepts_title("MIGHT HAVE A PROBLEM WITH EVERYTHING", road) is None
     assert accepts_title("OKAY, THIS IS NOT MY FAULT AT THIS", fault) is None
     assert accepts_title("HE WALKED INTO THE FIRE", road) == "HE WALKED INTO THE FIRE"
     assert accepts_title("SOMETHING WENT WRONG AT", road) is None

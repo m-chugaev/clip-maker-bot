@@ -23,7 +23,7 @@ Style: Caption,Anton,72,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 YELLOW = "{{\\c&H0000FFFF&\\3c&H00000000&}}{word}{{\\c&H00FFFFFF&}}"
-MAX_WORDS = 4
+MAX_WORDS = 3
 PHRASE_GAP = 0.45
 LAST_WORD_PAD = 0.15
 HOOK_MARGIN = 816

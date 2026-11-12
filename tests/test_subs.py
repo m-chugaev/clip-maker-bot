@@ -44,15 +44,16 @@ def test_censor_words():
         assert censor_word(source) == expected
 
 
-def test_chunks_are_one_to_four_words():
+def test_chunks_are_one_to_three_words():
     words = []
     for index in range(10):
         start = index * 0.2
         words.append(Word(start, start + 0.15, f"w{index}"))
     chunks = chunk_words(words)
     assert chunks
-    assert all(1 <= len(chunk) <= 4 for chunk in chunks)
+    assert all(1 <= len(chunk) <= 3 for chunk in chunks)
     assert sum(len(chunk) for chunk in chunks) == 10
+    assert [len(chunk) for chunk in chunks] == [3, 3, 3, 1]
 
 
 def test_gap_and_sentence_split():
@@ -79,7 +80,9 @@ def test_ass_karaoke_censor_and_timing():
     assert "Fontname" in ass
     assert "Anton,72" in ass
     assert "Anton" in ass
+    assert ",1,6,2,8,48,48,728,1" in ass
     assert ",728,1" in ass
+    assert r"{\c&H0000FFFF&\3c&H00000000&}" in ass
     assert "fucking" not in ass.lower()
     assert "***" in ass
     assert r"{\c&H0000FFFF&" in ass

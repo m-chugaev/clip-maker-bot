@@ -3,12 +3,17 @@ import logging
 
 from clipmaker.edit import hook_title
 from clipmaker.subs import Word
-from clipmaker.titles import choose_hook_title, llm_hook_title
+from clipmaker.titles import SYSTEM, choose_hook_title, llm_hook_title
 
 
 def _words() -> list[Word]:
     tokens = ["might", "have", "a", "problem", "with", "road", "rage", "I"]
     return [Word(index * 0.2, index * 0.2 + 0.15, token) for index, token in enumerate(tokens)]
+
+
+def test_prompt_asks_for_three_to_five_words():
+    assert "3 to 5 words" in SYSTEM
+    assert "3 to 8" not in SYSTEM
 
 
 def test_title_picker_retries_then_keeps_a_new_line():

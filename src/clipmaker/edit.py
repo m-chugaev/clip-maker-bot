@@ -275,6 +275,11 @@ def _core(token: str) -> str:
     return token.strip(".,!?;:\"'“”").casefold()
 
 
+def _dangling_end(token: str) -> bool:
+    core = _core(token)
+    return core in _DANGLING or len(core) == 1
+
+
 def _contains_slice(haystack: list[str], needle: list[str]) -> bool:
     if not needle or len(needle) > len(haystack):
         return False
@@ -286,13 +291,13 @@ def trim_clause(tokens: list[str]) -> list[str]:
     cleaned = [token.strip() for token in tokens if token.strip()]
     while cleaned and _core(cleaned[0]) in _FILLERS:
         cleaned.pop(0)
-    while cleaned and _core(cleaned[-1]) in _DANGLING:
+    while cleaned and _dangling_end(cleaned[-1]):
         cleaned.pop()
     if len(cleaned) > 8:
         cleaned = cleaned[-8:]
         while cleaned and (_core(cleaned[0]) in _FILLERS or _core(cleaned[0]) in _DANGLING):
             cleaned.pop(0)
-        while cleaned and _core(cleaned[-1]) in _DANGLING:
+        while cleaned and _dangling_end(cleaned[-1]):
             cleaned.pop()
     if cleaned:
         cleaned[-1] = cleaned[-1].rstrip(",;:")
@@ -301,12 +306,39 @@ def trim_clause(tokens: list[str]) -> list[str]:
     return cleaned
 
 
+def _title_window(tokens: list[str]) -> list[str] | None:
+    cleaned = [token.strip() for token in tokens if token.strip()]
+    best: list[str] | None = None
+    best_key: tuple[int, int] | None = None
+    for start, token in enumerate(cleaned):
+        if _core(token) in _FILLERS:
+            continue
+        for length in (3, 4, 5):
+            end = start + length
+            if end > len(cleaned) or _dangling_end(cleaned[end - 1]):
+                continue
+            chunk = list(cleaned[start:end])
+            chunk[-1] = chunk[-1].rstrip(",;:")
+            if not _core(chunk[-1]) or _dangling_end(chunk[-1]):
+                continue
+            while len(chunk) > 3 and _core(chunk[0]) in {"a", "an", "the"}:
+                chunk.pop(0)
+            key = (end, len(chunk))
+            if best_key is None or key > best_key:
+                best_key = key
+                best = chunk
+    return best
+
+
 def _clause_title(tokens: list[str], first: str) -> str | None:
-    chosen = trim_clause(tokens)
-    if not 3 <= len(chosen) <= 8:
+    chosen = _title_window(tokens)
+    if not chosen:
         return None
     title = " ".join(chosen).upper().replace("<", "").replace(">", "")
-    if not title or title.casefold() == first:
+    parts = title.split()
+    if not 3 <= len(parts) <= 5 or _dangling_end(parts[-1]):
+        return None
+    if title.casefold() == first:
         return None
     return title
 
@@ -344,7 +376,9 @@ def accepts_title(title: str, words: list[Word]) -> str | None:
     if not normalized:
         return None
     parts = normalized.split()
-    if _core(parts[0]) in _FILLERS or _core(parts[-1]) in _DANGLING:
+    if not 3 <= len(parts) <= 5:
+        return None
+    if _core(parts[0]) in _FILLERS or _dangling_end(parts[-1]):
         return None
     cores = [_core(part) for part in parts]
     spoken = transcript_cores(words)
@@ -403,6 +437,8 @@ def parse_title_response(content: str) -> list[str]:
 def normalize_title(text: str) -> str | None:
     parts = (text or "").replace("<", " ").replace(">", " ").split()
     if not 3 <= len(parts) <= 8:
+        return None
+    if _dangling_end(parts[-1]):
         return None
     return " ".join(parts).upper()
 
