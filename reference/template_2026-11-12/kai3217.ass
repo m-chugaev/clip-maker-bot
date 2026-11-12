@@ -1,0 +1,109 @@
+[Script Info]
+Title: kai_3217
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Caption,Anton,72,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0.5,0,1,6,2,8,48,48,728,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.56,Caption,,0,0,816,,{\c&H0000FFFF&\3c&H00000000&}oh{\c&H00FFFFFF&} my\N*** god
+Dialogue: 0,0:00:00.56,0:00:01.24,Caption,,0,0,816,,oh {\c&H0000FFFF&\3c&H00000000&}my{\c&H00FFFFFF&}\N*** god
+Dialogue: 0,0:00:01.24,0:00:01.56,Caption,,0,0,816,,oh my\N{\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&} god
+Dialogue: 0,0:00:01.56,0:00:01.98,Caption,,0,0,816,,oh my\N*** {\c&H0000FFFF&\3c&H00000000&}god{\c&H00FFFFFF&}
+Dialogue: 0,0:00:01.98,0:00:02.36,Caption,,0,0,816,,{\c&H0000FFFF&\3c&H00000000&}holy{\c&H00FFFFFF&} ***
+Dialogue: 0,0:00:02.36,0:00:03.00,Caption,,0,0,816,,holy {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}
+Dialogue: 0,0:00:03.08,0:00:03.85,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}
+Dialogue: 0,0:00:04.87,0:00:05.58,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}
+Dialogue: 0,0:00:05.65,0:00:06.17,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}I{\c&H00FFFFFF&} ain't\Ngoing anywhere
+Dialogue: 0,0:00:06.17,0:00:06.69,Caption,,0,0,0,,I {\c&H0000FFFF&\3c&H00000000&}ain't{\c&H00FFFFFF&}\Ngoing anywhere
+Dialogue: 0,0:00:06.69,0:00:06.91,Caption,,0,0,0,,I ain't\N{\c&H0000FFFF&\3c&H00000000&}going{\c&H00FFFFFF&} anywhere
+Dialogue: 0,0:00:06.91,0:00:07.67,Caption,,0,0,0,,I ain't\Ngoing {\c&H0000FFFF&\3c&H00000000&}anywhere{\c&H00FFFFFF&}
+Dialogue: 0,0:00:07.67,0:00:08.05,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}Davey{\c&H00FFFFFF&} until some\Nmore of these
+Dialogue: 0,0:00:08.05,0:00:08.23,Caption,,0,0,0,,Davey {\c&H0000FFFF&\3c&H00000000&}until{\c&H00FFFFFF&} some\Nmore of these
+Dialogue: 0,0:00:08.23,0:00:08.49,Caption,,0,0,0,,Davey until {\c&H0000FFFF&\3c&H00000000&}some{\c&H00FFFFFF&}\Nmore of these
+Dialogue: 0,0:00:08.49,0:00:08.71,Caption,,0,0,0,,Davey until some\N{\c&H0000FFFF&\3c&H00000000&}more{\c&H00FFFFFF&} of these
+Dialogue: 0,0:00:08.71,0:00:08.79,Caption,,0,0,0,,Davey until some\Nmore {\c&H0000FFFF&\3c&H00000000&}of{\c&H00FFFFFF&} these
+Dialogue: 0,0:00:08.79,0:00:08.93,Caption,,0,0,0,,Davey until some\Nmore of {\c&H0000FFFF&\3c&H00000000&}these{\c&H00FFFFFF&}
+Dialogue: 0,0:00:08.93,0:00:09.17,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}guys{\c&H00FFFFFF&} kill\Neach other
+Dialogue: 0,0:00:09.17,0:00:09.55,Caption,,0,0,0,,guys {\c&H0000FFFF&\3c&H00000000&}kill{\c&H00FFFFFF&}\Neach other
+Dialogue: 0,0:00:09.55,0:00:09.81,Caption,,0,0,0,,guys kill\N{\c&H0000FFFF&\3c&H00000000&}each{\c&H00FFFFFF&} other
+Dialogue: 0,0:00:09.81,0:00:10.28,Caption,,0,0,0,,guys kill\Neach {\c&H0000FFFF&\3c&H00000000&}other{\c&H00FFFFFF&}
+Dialogue: 0,0:00:10.36,0:00:10.66,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}let's{\c&H00FFFFFF&} go let's\Ngo let's go
+Dialogue: 0,0:00:10.66,0:00:10.74,Caption,,0,0,0,,let's {\c&H0000FFFF&\3c&H00000000&}go{\c&H00FFFFFF&} let's\Ngo let's go
+Dialogue: 0,0:00:10.74,0:00:10.84,Caption,,0,0,0,,let's go {\c&H0000FFFF&\3c&H00000000&}let's{\c&H00FFFFFF&}\Ngo let's go
+Dialogue: 0,0:00:10.84,0:00:10.92,Caption,,0,0,0,,let's go let's\N{\c&H0000FFFF&\3c&H00000000&}go{\c&H00FFFFFF&} let's go
+Dialogue: 0,0:00:10.92,0:00:10.98,Caption,,0,0,0,,let's go let's\Ngo {\c&H0000FFFF&\3c&H00000000&}let's{\c&H00FFFFFF&} go
+Dialogue: 0,0:00:10.98,0:00:11.56,Caption,,0,0,0,,let's go let's\Ngo let's {\c&H0000FFFF&\3c&H00000000&}go{\c&H00FFFFFF&}
+Dialogue: 0,0:00:11.56,0:00:11.84,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&} *** is\Na movie chat
+Dialogue: 0,0:00:11.84,0:00:11.94,Caption,,0,0,0,,this {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&} is\Na movie chat
+Dialogue: 0,0:00:11.94,0:00:12.02,Caption,,0,0,0,,this *** {\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&}\Na movie chat
+Dialogue: 0,0:00:12.02,0:00:12.12,Caption,,0,0,0,,this *** is\N{\c&H0000FFFF&\3c&H00000000&}a{\c&H00FFFFFF&} movie chat
+Dialogue: 0,0:00:12.12,0:00:12.26,Caption,,0,0,0,,this *** is\Na {\c&H0000FFFF&\3c&H00000000&}movie{\c&H00FFFFFF&} chat
+Dialogue: 0,0:00:12.26,0:00:12.63,Caption,,0,0,0,,this *** is\Na movie {\c&H0000FFFF&\3c&H00000000&}chat{\c&H00FFFFFF&}
+Dialogue: 0,0:00:13.04,0:00:13.36,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}I'll{\c&H00FFFFFF&} meet you\Nin the courtyard\Nby the side
+Dialogue: 0,0:00:13.36,0:00:13.52,Caption,,0,0,0,,I'll {\c&H0000FFFF&\3c&H00000000&}meet{\c&H00FFFFFF&} you\Nin the courtyard\Nby the side
+Dialogue: 0,0:00:13.52,0:00:13.68,Caption,,0,0,0,,I'll meet {\c&H0000FFFF&\3c&H00000000&}you{\c&H00FFFFFF&}\Nin the courtyard\Nby the side
+Dialogue: 0,0:00:13.68,0:00:13.82,Caption,,0,0,0,,I'll meet you\N{\c&H0000FFFF&\3c&H00000000&}in{\c&H00FFFFFF&} the courtyard\Nby the side
+Dialogue: 0,0:00:13.82,0:00:13.94,Caption,,0,0,0,,I'll meet you\Nin {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} courtyard\Nby the side
+Dialogue: 0,0:00:13.94,0:00:14.22,Caption,,0,0,0,,I'll meet you\Nin the {\c&H0000FFFF&\3c&H00000000&}courtyard{\c&H00FFFFFF&}\Nby the side
+Dialogue: 0,0:00:14.22,0:00:14.78,Caption,,0,0,0,,I'll meet you\Nin the courtyard\N{\c&H0000FFFF&\3c&H00000000&}by{\c&H00FFFFFF&} the side
+Dialogue: 0,0:00:14.78,0:00:14.86,Caption,,0,0,0,,I'll meet you\Nin the courtyard\Nby {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} side
+Dialogue: 0,0:00:14.86,0:00:14.88,Caption,,0,0,0,,I'll meet you\Nin the courtyard\Nby the {\c&H0000FFFF&\3c&H00000000&}side{\c&H00FFFFFF&}
+Dialogue: 0,0:00:14.88,0:00:15.06,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}What{\c&H00FFFFFF&} the ***
+Dialogue: 0,0:00:15.06,0:00:15.22,Caption,,0,0,0,,What {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} ***
+Dialogue: 0,0:00:15.22,0:00:15.58,Caption,,0,0,0,,What the {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}
+Dialogue: 0,0:00:15.73,0:00:16.03,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}Why{\c&H00FFFFFF&} did you\Ngo down
+Dialogue: 0,0:00:16.03,0:00:16.13,Caption,,0,0,0,,Why {\c&H0000FFFF&\3c&H00000000&}did{\c&H00FFFFFF&} you\Ngo down
+Dialogue: 0,0:00:16.13,0:00:16.23,Caption,,0,0,0,,Why did {\c&H0000FFFF&\3c&H00000000&}you{\c&H00FFFFFF&}\Ngo down
+Dialogue: 0,0:00:16.23,0:00:16.33,Caption,,0,0,0,,Why did you\N{\c&H0000FFFF&\3c&H00000000&}go{\c&H00FFFFFF&} down
+Dialogue: 0,0:00:16.33,0:00:16.62,Caption,,0,0,0,,Why did you\Ngo {\c&H0000FFFF&\3c&H00000000&}down{\c&H00FFFFFF&}
+Dialogue: 0,0:00:17.07,0:00:17.33,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}Why{\c&H00FFFFFF&} the ***\Ndid you go\Ndown
+Dialogue: 0,0:00:17.33,0:00:17.49,Caption,,0,0,0,,Why {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} ***\Ndid you go\Ndown
+Dialogue: 0,0:00:17.49,0:00:18.05,Caption,,0,0,0,,Why the {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}\Ndid you go\Ndown
+Dialogue: 0,0:00:18.05,0:00:18.49,Caption,,0,0,0,,Why the ***\N{\c&H0000FFFF&\3c&H00000000&}did{\c&H00FFFFFF&} you go\Ndown
+Dialogue: 0,0:00:18.49,0:00:18.59,Caption,,0,0,0,,Why the ***\Ndid {\c&H0000FFFF&\3c&H00000000&}you{\c&H00FFFFFF&} go\Ndown
+Dialogue: 0,0:00:18.59,0:00:18.71,Caption,,0,0,0,,Why the ***\Ndid you {\c&H0000FFFF&\3c&H00000000&}go{\c&H00FFFFFF&}\Ndown
+Dialogue: 0,0:00:18.71,0:00:19.02,Caption,,0,0,0,,Why the ***\Ndid you go\N{\c&H0000FFFF&\3c&H00000000&}down{\c&H00FFFFFF&}
+Dialogue: 0,0:00:20.40,0:00:20.88,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}Come{\c&H00FFFFFF&} on
+Dialogue: 0,0:00:20.88,0:00:21.52,Caption,,0,0,0,,Come {\c&H0000FFFF&\3c&H00000000&}on{\c&H00FFFFFF&}
+Dialogue: 0,0:00:21.52,0:00:21.60,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}You{\c&H00FFFFFF&} gotta be\Ndoing the rap\Nright
+Dialogue: 0,0:00:21.60,0:00:21.76,Caption,,0,0,0,,You {\c&H0000FFFF&\3c&H00000000&}gotta{\c&H00FFFFFF&} be\Ndoing the rap\Nright
+Dialogue: 0,0:00:21.76,0:00:21.92,Caption,,0,0,0,,You gotta {\c&H0000FFFF&\3c&H00000000&}be{\c&H00FFFFFF&}\Ndoing the rap\Nright
+Dialogue: 0,0:00:21.92,0:00:22.40,Caption,,0,0,0,,You gotta be\N{\c&H0000FFFF&\3c&H00000000&}doing{\c&H00FFFFFF&} the rap\Nright
+Dialogue: 0,0:00:22.40,0:00:22.60,Caption,,0,0,0,,You gotta be\Ndoing {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} rap\Nright
+Dialogue: 0,0:00:22.60,0:00:22.92,Caption,,0,0,0,,You gotta be\Ndoing the {\c&H0000FFFF&\3c&H00000000&}rap{\c&H00FFFFFF&}\Nright
+Dialogue: 0,0:00:22.92,0:00:23.50,Caption,,0,0,0,,You gotta be\Ndoing the rap\N{\c&H0000FFFF&\3c&H00000000&}right{\c&H00FFFFFF&}
+Dialogue: 0,0:00:23.50,0:00:23.86,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}What{\c&H00FFFFFF&} the ***\Nis this
+Dialogue: 0,0:00:23.86,0:00:24.10,Caption,,0,0,0,,What {\c&H0000FFFF&\3c&H00000000&}the{\c&H00FFFFFF&} ***\Nis this
+Dialogue: 0,0:00:24.10,0:00:24.32,Caption,,0,0,0,,What the {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}\Nis this
+Dialogue: 0,0:00:24.32,0:00:24.56,Caption,,0,0,0,,What the ***\N{\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&} this
+Dialogue: 0,0:00:24.56,0:00:25.03,Caption,,0,0,0,,What the ***\Nis {\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&}
+Dialogue: 0,0:00:30.26,0:00:31.02,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}Oh{\c&H00FFFFFF&} my ***\Ngod holy ***
+Dialogue: 0,0:00:31.02,0:00:31.78,Caption,,0,0,0,,Oh {\c&H0000FFFF&\3c&H00000000&}my{\c&H00FFFFFF&} ***\Ngod holy ***
+Dialogue: 0,0:00:31.78,0:00:32.10,Caption,,0,0,0,,Oh my {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}\Ngod holy ***
+Dialogue: 0,0:00:32.10,0:00:32.52,Caption,,0,0,0,,Oh my ***\N{\c&H0000FFFF&\3c&H00000000&}god{\c&H00FFFFFF&} holy ***
+Dialogue: 0,0:00:32.52,0:00:32.90,Caption,,0,0,0,,Oh my ***\Ngod {\c&H0000FFFF&\3c&H00000000&}holy{\c&H00FFFFFF&} ***
+Dialogue: 0,0:00:32.90,0:00:33.30,Caption,,0,0,0,,Oh my ***\Ngod holy {\c&H0000FFFF&\3c&H00000000&}***{\c&H00FFFFFF&}
+Dialogue: 0,0:00:33.30,0:00:34.42,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}what{\c&H00FFFFFF&} is\Nthis RNG
+Dialogue: 0,0:00:34.42,0:00:34.56,Caption,,0,0,0,,what {\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&}\Nthis RNG
+Dialogue: 0,0:00:34.56,0:00:34.72,Caption,,0,0,0,,what is\N{\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&} RNG
+Dialogue: 0,0:00:34.72,0:00:35.20,Caption,,0,0,0,,what is\Nthis {\c&H0000FFFF&\3c&H00000000&}RNG{\c&H00FFFFFF&}
+Dialogue: 0,0:00:35.20,0:00:36.24,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}what{\c&H00FFFFFF&} is this\NRNG bro
+Dialogue: 0,0:00:36.24,0:00:36.56,Caption,,0,0,0,,what {\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&} this\NRNG bro
+Dialogue: 0,0:00:36.56,0:00:36.74,Caption,,0,0,0,,what is {\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&}\NRNG bro
+Dialogue: 0,0:00:36.74,0:00:37.24,Caption,,0,0,0,,what is this\N{\c&H0000FFFF&\3c&H00000000&}RNG{\c&H00FFFFFF&} bro
+Dialogue: 0,0:00:37.24,0:00:37.52,Caption,,0,0,0,,what is this\NRNG {\c&H0000FFFF&\3c&H00000000&}bro{\c&H00FFFFFF&}
+Dialogue: 0,0:00:37.52,0:00:38.08,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}what{\c&H00FFFFFF&} is this
+Dialogue: 0,0:00:38.08,0:00:38.26,Caption,,0,0,0,,what {\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&} this
+Dialogue: 0,0:00:38.26,0:00:38.56,Caption,,0,0,0,,what is {\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&}
+Dialogue: 0,0:00:38.56,0:00:39.04,Caption,,0,0,0,,{\c&H0000FFFF&\3c&H00000000&}what{\c&H00FFFFFF&} is\Nthis RNG
+Dialogue: 0,0:00:39.04,0:00:40.18,Caption,,0,0,0,,what {\c&H0000FFFF&\3c&H00000000&}is{\c&H00FFFFFF&}\Nthis RNG
+Dialogue: 0,0:00:40.18,0:00:40.36,Caption,,0,0,0,,what is\N{\c&H0000FFFF&\3c&H00000000&}this{\c&H00FFFFFF&} RNG
+Dialogue: 0,0:00:40.36,0:00:40.99,Caption,,0,0,0,,what is\Nthis {\c&H0000FFFF&\3c&H00000000&}RNG{\c&H00FFFFFF&}

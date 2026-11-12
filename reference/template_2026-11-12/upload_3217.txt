@@ -1,0 +1,32 @@
+======== CLIP: KAI 32:17 (HE WALKED INTO THE FIRE) ========
+FILE
+/workspace/clips/2924282282/out/kai_3217.mp4
+Duration: 45.90s
+Size: 39,487,981 bytes (37.7 MB)
+Format: 1080x1920, 60fps
+Hook source (pad): 87.00-90.00  VOD 32:17:07.00-32:17:10.00
+Main start (pad): 22.00  VOD 32:16:02.00
+Main end (pad): 102.35  VOD 32:17:22.35
+Transition: 5-frame (0.083s) white flash + subtle 83ms downward whoosh
+Crops: cam=400:222:0:266  game=972:1080:474:0 (no phone/menu on the right; chat cropped out)
+Edit: hook cold open of the explosion, then jump-cut setup from the standoff/escape to the burning helicopter and Mission Failed, ending on a face punch-in so the subscribe overlay does not cover the punchline.
+
+TITLE
+He Walked Into the Fire #shorts
+
+DESCRIPTION
+Clip from KaiCenat
+Twitch: https://www.twitch.tv/kaicenat
+Stream: PLAYING EVERY GTA UNTIL I BEAT IT (GTA V part)
+VOD: https://www.twitch.tv/videos/2924282282?t=32h16m2s
+
+All credit goes to KaiCenat. Clip edited by Chat Explodes.
+
+If you're the creator and want this removed, contact me and I'll take it down.
+
+🔔 Subscribe for the funniest Twitch moments: @ChatExplodesMoments
+
+#shorts #GTAV #Twitch #KaiCenat #TwitchClips #GTA
+
+TAGS
+GTA V, GTA5, Grand Theft Auto V, KaiCenat, Kai Cenat, Twitch, Twitch clips, Twitch moments, Shorts, YouTube Shorts, funny, Mission Failed, Michael died, Kortz Center, Chat Explodes
