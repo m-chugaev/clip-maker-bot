@@ -1,6 +1,8 @@
 import numpy as np
 
 from clipmaker.edit import (
+    MAX_EVENTS_10S,
+    MIN_EVENT_GAP,
     accepts_title,
     best_title,
     build_description,
@@ -31,12 +33,16 @@ def _words(*pairs: tuple[float, float, str]) -> list[Word]:
 def test_long_pauses_are_cut_and_short_ones_stay():
     words = _words((0.0, 0.3, "hi"), (0.5, 0.7, "there"), (2.2, 2.4, "boom"))
     keeps = cut_pauses(words, 8.0)
-    assert keeps == [(0.0, 0.85), (2.2, 2.55)]
+    # "there" does not end the sentence and "boom" comes back inside 1.5s, so that gap stays.
+    assert any(start <= 0.4 and end >= 2.4 for start, end in keeps)
     quiet = cut_pauses([], 8.0)
     assert quiet == [(0.0, 8.0)]
     long_quiet = cut_pauses([], 70.0)
     assert long_quiet[0][1] - long_quiet[0][0] <= 50.0
     assert long_quiet[0][1] == 70.0
+    longer = cut_pauses([], 100.0)
+    assert longer[0][1] == 100.0
+    assert longer[0][1] - longer[0][0] >= 65.0 - 0.05
 
 
 def test_short_story_is_not_stretched_and_long_story_keeps_the_ending():
@@ -89,7 +95,28 @@ def test_punch_schedule_is_uneven_and_ends_on_the_face():
     full = [segment for segment in story if not segment.face]
     assert full
     assert all(1.10 <= segment.zoom <= 1.12 for segment in full)
-    assert all(2.0 <= round(segment.duration, 2) <= 4.0 for segment in full[:-1])
+    events: list[float] = []
+    cursor = 0.0
+    previous = None
+    for segment in segments:
+        if segment.kind == "story":
+            changed = (
+                previous is None
+                or previous.kind != "story"
+                or abs(segment.start - previous.end) > 0.04
+                or abs(segment.zoom - previous.zoom) > 0.001
+                or segment.face != previous.face
+            )
+            if changed:
+                events.append(cursor)
+            previous = segment
+        cursor += segment.duration
+    for left, right in zip(events, events[1:]):
+        assert right - left >= MIN_EVENT_GAP - 0.03
+    for moment in events:
+        packed = [item for item in events if moment - 10.0 < item <= moment + 1e-6]
+        assert len(packed) <= MAX_EVENTS_10S
+    assert len({round(segment.zoom, 2) for segment in full}) >= 2
     total = sum(segment.duration for segment in segments)
     face_at = sum(segment.duration for segment in segments if not segment.face)
     # The face window is the tail. A slice that started just before it can be absorbed.
