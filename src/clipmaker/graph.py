@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from clipmaker.edit import AUDIO_FADE, END_CARD_SECONDS, FLASH_SECONDS, HOOK_SECONDS
+from clipmaker.edit import END_CARD_SECONDS, FLASH_SECONDS, HOOK_SECONDS, XFADE
 from clipmaker.errors import ClipError
 
 OUT_W = 1080
@@ -274,14 +274,24 @@ def zoom_filter(zoom: float, face: bool) -> str:
     return f"scale={sw}:{sh}:flags=lanczos,crop={OUT_W}:{OUT_H}:{x}:{y},setsar=1,format=yuv420p"
 
 
-def _audio_fade(duration: float, fade_in: bool) -> str:
-    fade = min(AUDIO_FADE, max(0.0, duration) / 3)
-    if fade < 0.001:
-        return ""
+def _segment_row(
+    row: Sequence[object],
+) -> tuple[str, float, float, float, bool, bool, float]:
+    kind, start, end, zoom, face, fade_in = row[:6]
+    fade = float(row[6]) if len(row) > 6 else XFADE
+    return str(kind), float(start), float(end), float(zoom), bool(face), bool(fade_in), fade
+
+
+def _audio_fade(duration: float, fade_in: bool, fade_in_s: float, fade_out_s: float) -> str:
     parts: list[str] = []
-    if fade_in:
-        parts.append(f"afade=t=in:st=0:d={fade:.3f}")
-    parts.append(f"afade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}")
+    fade_in_s = min(max(0.0, fade_in_s), max(0.0, duration) / 3)
+    fade_out_s = min(max(0.0, fade_out_s), max(0.0, duration) / 3)
+    if fade_in and fade_in_s >= 0.001:
+        parts.append(f"afade=t=in:st=0:d={fade_in_s:.3f}:curve=qsin")
+    if fade_out_s >= 0.001:
+        parts.append(f"afade=t=out:st={max(0.0, duration - fade_out_s):.3f}:d={fade_out_s:.3f}:curve=qsin")
+    if not parts:
+        return ""
     return "," + ",".join(parts)
 
 
@@ -327,7 +337,16 @@ def _video_piece(
     )
 
 
-def _audio_piece(index: int, kind: str, start: float, end: float, fade_in: bool, has_audio: bool) -> str:
+def _audio_piece(
+    index: int,
+    kind: str,
+    start: float,
+    end: float,
+    fade_in: bool,
+    has_audio: bool,
+    fade_in_s: float = XFADE,
+    fade_out_s: float = XFADE,
+) -> str:
     label = f"a{index}"
     if kind == "flash":
         return (
@@ -336,7 +355,7 @@ def _audio_piece(index: int, kind: str, start: float, end: float, fade_in: bool,
             f"atrim=duration={FLASH_SECONDS:.6f},asetpts=PTS-STARTPTS,volume=0.35,{_stereo()}[{label}]"
         )
     duration = max(0.04, end - start)
-    fades = _audio_fade(duration, fade_in)
+    fades = _audio_fade(duration, fade_in, fade_in_s, fade_out_s)
     if has_audio:
         return (
             f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS"
@@ -353,7 +372,7 @@ def build_template_graph(
     src_w: int,
     src_h: int,
     crop: Crop | None,
-    segments: Sequence[tuple[str, float, float, float, bool, bool]],
+    segments: Sequence[Sequence[object]],
     ass_path: str | None,
     fonts_dir: str | None,
     title: bool,
@@ -366,9 +385,11 @@ def build_template_graph(
     parts: list[str] = []
     vlabels: list[str] = []
     alabels: list[str] = []
-    for index, (kind, start, end, zoom, face, fade_in) in enumerate(segments):
+    rows = [_segment_row(row) for row in segments]
+    for index, (kind, start, end, zoom, face, fade_in, fade) in enumerate(rows):
+        fade_out = rows[index + 1][6] if index + 1 < len(rows) else XFADE
         parts.append(_video_piece(index, kind, start, end, zoom, face, crop, src_w, src_h))
-        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio))
+        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio, fade, fade_out))
         vlabels.append(f"[v{index}]")
         alabels.append(f"[a{index}]")
     count = len(segments)
@@ -405,13 +426,15 @@ def build_template_graph(
 
 
 def build_audio_edit_graph(
-    segments: Sequence[tuple[str, float, float, float, bool, bool]],
+    segments: Sequence[Sequence[object]],
     has_audio: bool,
 ) -> str:
     parts: list[str] = []
     labels: list[str] = []
-    for index, (kind, start, end, _zoom, _face, fade_in) in enumerate(segments):
-        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio))
+    rows = [_segment_row(row) for row in segments]
+    for index, (kind, start, end, _zoom, _face, fade_in, fade) in enumerate(rows):
+        fade_out = rows[index + 1][6] if index + 1 < len(rows) else XFADE
+        parts.append(_audio_piece(index, kind, start, end, fade_in, has_audio, fade, fade_out))
         labels.append(f"[a{index}]")
     count = len(segments)
     parts.append("".join(labels) + f"concat=n={count}:v=0:a=1[acat]")

@@ -28,9 +28,12 @@ def _model(name: str, device: str, compute_type: str, cache: str):
     )
 
 
-def transcribe_pcm(pcm: np.ndarray, settings: Settings, *, vad: bool = True) -> list[Word]:
+def transcribe_pcm(pcm: np.ndarray, settings: Settings, *, vad: bool = False) -> list[Word]:
     if pcm.size == 0:
         raise ClipError("нет звука")
+    # Game hits, screams and laughter are not speech. The VAD filter was dropping
+    # them before the editor could decide, so it stays off even if a caller asks.
+    del vad
     model = _model(
         settings.whisper_model,
         settings.whisper_device,
@@ -44,7 +47,7 @@ def transcribe_pcm(pcm: np.ndarray, settings: Settings, *, vad: bool = True) -> 
             np.ascontiguousarray(pcm, dtype=np.float32),
             language=lang,
             word_timestamps=True,
-            vad_filter=vad,
+            vad_filter=False,
             beam_size=5,
         )
     except Exception as exc:

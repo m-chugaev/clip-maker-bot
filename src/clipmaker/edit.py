@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 from dataclasses import dataclass, replace
 
 import numpy as np
 
-from clipmaker.subs import Word, censor_word, clean_word
+from clipmaker.subs import Word, censor_word, clean_word, sentence_end
+
+logger = logging.getLogger(__name__)
 
 HOOK_SECONDS = 3.0
 FLASH_SECONDS = 5 / 60
@@ -18,6 +22,26 @@ END_CARD_SECONDS = 6.2
 MAX_OUTPUT_SECONDS = 50.0
 PUNCH_GAPS = (2.4, 3.6, 2.7, 3.3, 2.2, 3.8, 2.9, 3.4)
 PUNCH_ZOOMS = (1.12, 1.10, 1.12, 1.11, 1.10)
+FPS = 60.0
+PRE_ROLL = 0.10
+POST_ROLL = 0.15
+MIN_ROLL = 0.06
+MAX_SNAP = 0.6
+PHRASE_GAP = 0.30
+PHRASE_EXT_MAX = 1.5
+MIN_SKIP = 0.8
+MIN_SEG = 1.2
+MIN_EVENT_GAP = 1.2
+MAX_EVENTS_10S = 3
+PROTECT_BEFORE = 1.5
+PROTECT_AFTER = 1.0
+XFADE = 0.020
+XFADE_STEP = 0.080
+STEP_DB = 8.0
+LOUD_PAUSE_DBFS = -30.0
+MAX_REMOVE_FRAC = 0.35
+SNAP_WINDOW = 0.06
+QUIET_WINDOW = 0.010
 
 
 @dataclass(frozen=True)
@@ -28,6 +52,7 @@ class Segment:
     zoom: float
     face: bool
     fade_in: bool
+    fade: float = XFADE
 
     @property
     def duration(self) -> float:
@@ -42,6 +67,8 @@ class EditPlan:
     title: str
     keeps: tuple[tuple[float, float], ...]
     segments: tuple[Segment, ...]
+    punchline: tuple[float, float] | None = None
+    protect: tuple[float, float] | None = None
 
     @property
     def duration(self) -> float:
@@ -53,38 +80,12 @@ def cut_pauses(
     duration: float,
     threshold: float = PAUSE_THRESHOLD,
     keep: float = PAUSE_KEEP,
+    pcm: np.ndarray | None = None,
+    sample_rate: int = 16000,
 ) -> list[tuple[float, float]]:
-    duration = max(0.0, float(duration))
-    if duration <= 0:
+    if threshold <= 0 or keep < 0:
         return []
-    speech: list[list[float]] = []
-    for word in sorted(words, key=lambda item: (item.start, item.end)):
-        start = min(duration, max(0.0, float(word.start)))
-        end = min(duration, max(start, float(word.end)))
-        if end - start < 0.02:
-            continue
-        if not speech or start - speech[-1][1] > threshold:
-            speech.append([start, end])
-        else:
-            speech[-1][1] = max(speech[-1][1], end)
-    if not speech:
-        if duration <= MAX_OUTPUT_SECONDS:
-            return [(0.0, duration)]
-        return [(duration - MAX_OUTPUT_SECONDS, duration)]
-    keeps: list[tuple[float, float]] = []
-    for index, (start, end) in enumerate(speech):
-        if index + 1 < len(speech):
-            gap = speech[index + 1][0] - end
-            tail = min(keep, max(0.0, gap))
-        else:
-            tail = min(keep, max(0.0, duration - end))
-        stop = min(duration, end + tail)
-        begin = start
-        if keeps and begin < keeps[-1][1]:
-            begin = keeps[-1][1]
-        if stop - begin > 0.04:
-            keeps.append((begin, stop))
-    return keeps
+    return list(plan_keeps(words, duration, pcm=pcm, sample_rate=sample_rate).keeps)
 
 
 def fit_length(
@@ -93,9 +94,12 @@ def fit_length(
     hook_len: float,
     flash: float = FLASH_SECONDS,
     cap: float = MAX_OUTPUT_SECONDS,
+    floor: float = 0.0,
 ) -> list[tuple[float, float]]:
     rows = [(float(start), float(end)) for start, end in keeps if end - start > 0.04]
     budget = cap - max(0.0, hook_len) - flash
+    if floor > budget:
+        budget = floor
     if budget <= 0.05:
         if not rows:
             return []
@@ -111,6 +115,550 @@ def fit_length(
     if overflow > 0.02:
         kept[0] = (min(end - 0.05, start + overflow), end)
     return [(item_start, item_end) for item_start, item_end in kept if item_end - item_start > 0.04]
+
+
+_LOUD_LINEAR = 10 ** (LOUD_PAUSE_DBFS / 20.0)
+
+
+@dataclass(frozen=True)
+class EditLog:
+    source: float
+    kept: float
+    removed: float
+    cuts: int
+    loud: int
+    phrase: int
+    payoff: int
+    min_skip: int
+    keeps: tuple[tuple[float, float], ...]
+    punchline: tuple[float, float] | None
+    protect: tuple[float, float] | None
+
+
+def _frame(moment: float) -> float:
+    return round(float(moment) * FPS) / FPS
+
+
+def _clamp_frame(moment: float, lo: float, hi: float) -> float:
+    lo = float(lo)
+    hi = max(lo, float(hi))
+    snapped = _frame(min(hi, max(lo, moment)))
+    if snapped < lo - 1e-9:
+        snapped = math.ceil((lo - 1e-9) * FPS) / FPS
+    if snapped > hi + 1e-9:
+        snapped = math.floor((hi + 1e-9) * FPS) / FPS
+    return min(hi, max(lo, snapped))
+
+
+def _ordered_words(words: list[Word], duration: float) -> list[Word]:
+    rows: list[Word] = []
+    for word in sorted(words, key=lambda item: (item.start, item.end)):
+        start = min(duration, max(0.0, float(word.start)))
+        end = min(duration, max(start, float(word.end)))
+        if end - start < 0.02:
+            continue
+        rows.append(Word(start, end, word.word))
+    return rows
+
+
+def _rms(pcm: np.ndarray | None, start: float, end: float, sample_rate: int) -> float:
+    if pcm is None or pcm.size == 0 or sample_rate <= 0 or end <= start:
+        return 0.0
+    left = max(0, int(round(start * sample_rate)))
+    right = min(int(pcm.size), int(round(end * sample_rate)))
+    if right <= left:
+        return 0.0
+    chunk = pcm[left:right].astype(np.float64)
+    return float(np.sqrt(np.mean(np.square(chunk))))
+
+
+def _dbfs(rms: float) -> float:
+    if rms <= 1e-8:
+        return -120.0
+    return 20.0 * math.log10(min(1.0, rms))
+
+
+def _gap_is_loud(pcm: np.ndarray | None, start: float, end: float, sample_rate: int) -> bool:
+    if pcm is None or end - start < 0.05:
+        return False
+    if _rms(pcm, start, end, sample_rate) >= _LOUD_LINEAR:
+        return True
+    cursor = start
+    while cursor < end - 0.05:
+        window = min(end, cursor + 0.10)
+        if window - cursor >= 0.05 and _rms(pcm, cursor, window, sample_rate) >= _LOUD_LINEAR:
+            return True
+        cursor += 0.05
+    return False
+
+
+def _first_loud(pcm: np.ndarray | None, start: float, end: float, sample_rate: int) -> float | None:
+    if pcm is None:
+        return None
+    cursor = start
+    while cursor < end - 0.05:
+        window = min(end, cursor + 0.10)
+        if window - cursor >= 0.05 and _rms(pcm, cursor, window, sample_rate) >= _LOUD_LINEAR:
+            return cursor
+        cursor += 0.05
+    return None
+
+
+def _last_loud(pcm: np.ndarray | None, start: float, end: float, sample_rate: int) -> float | None:
+    if pcm is None:
+        return None
+    found: float | None = None
+    cursor = start
+    while cursor < end - 0.05:
+        window = min(end, cursor + 0.10)
+        if window - cursor >= 0.05 and _rms(pcm, cursor, window, sample_rate) >= _LOUD_LINEAR:
+            found = window
+        cursor += 0.05
+    return found
+
+
+def _refine_edge(
+    pcm: np.ndarray | None,
+    target: float,
+    lo: float,
+    hi: float,
+    sample_rate: int,
+) -> float:
+    lo = max(0.0, lo)
+    hi = max(lo, hi)
+    target = min(hi, max(lo, target))
+    if pcm is None or pcm.size == 0 or hi - lo < 1.0 / FPS:
+        return _clamp_frame(target, lo, hi)
+    window_lo = max(lo, target - min(SNAP_WINDOW, MAX_SNAP))
+    window_hi = min(hi, target + min(SNAP_WINDOW, MAX_SNAP))
+    best = target
+    best_rms = float("inf")
+    cursor = window_lo
+    while cursor <= window_hi + 1e-9:
+        rms = _rms(pcm, cursor, min(hi, cursor + QUIET_WINDOW), sample_rate)
+        if rms < best_rms - 1e-12:
+            best_rms = rms
+            best = cursor
+        cursor += 0.005
+    if abs(best - target) > MAX_SNAP:
+        best = target + math.copysign(MAX_SNAP, best - target)
+    return _clamp_frame(best, lo, hi)
+
+
+def _punchline_window(words: list[Word]) -> tuple[float, float] | None:
+    if not words:
+        return None
+    if any(sentence_end(word.word) for word in words):
+        end_index = max(index for index, word in enumerate(words) if sentence_end(word.word))
+        start_index = 0
+        for index in range(end_index - 1, -1, -1):
+            if sentence_end(words[index].word):
+                start_index = index + 1
+                break
+        return (words[start_index].start, words[end_index].end)
+    start = words[-1].start
+    for index in range(len(words) - 2, -1, -1):
+        if words[index + 1].start - words[index].end > PAUSE_THRESHOLD:
+            break
+        start = words[index].start
+    return (start, words[-1].end)
+
+
+def _overlaps(start: float, end: float, zone: tuple[float, float] | None) -> bool:
+    if zone is None:
+        return False
+    return end > zone[0] + 1e-3 and start < zone[1] - 1e-3
+
+
+def _is_payoff(
+    gap_start: float,
+    gap_end: float,
+    protect: tuple[float, float] | None,
+    punch_start: float | None,
+) -> bool:
+    if punch_start is not None and abs(gap_end - punch_start) <= 0.08:
+        return True
+    return _overlaps(gap_start, gap_end, protect)
+
+
+def _keeps_from_holes(
+    duration: float,
+    holes: list[tuple[float, float]],
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    cleaned: list[tuple[float, float]] = []
+    for start, end in sorted(holes):
+        start = min(duration, max(0.0, start))
+        end = min(duration, max(start, end))
+        if end - start < 0.02:
+            continue
+        if cleaned and start <= cleaned[-1][1] + 1e-3:
+            cleaned[-1] = (cleaned[-1][0], max(cleaned[-1][1], end))
+        else:
+            cleaned.append((start, end))
+    keeps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for start, end in cleaned:
+        if start - cursor > 0.02:
+            keeps.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor > 0.02:
+        keeps.append((cursor, duration))
+    return keeps, cleaned
+
+
+def _drop_hole(
+    holes: list[tuple[float, float]],
+    target: tuple[float, float],
+) -> list[tuple[float, float]]:
+    kept: list[tuple[float, float]] = []
+    dropped = False
+    for hole in holes:
+        if not dropped and abs(hole[0] - target[0]) < 1e-3 and abs(hole[1] - target[1]) < 1e-3:
+            dropped = True
+            continue
+        kept.append(hole)
+    return kept
+
+
+def _merge_short(duration: float, holes: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], int]:
+    extra = 0
+    changed = True
+    while changed:
+        changed = False
+        keeps, holes = _keeps_from_holes(duration, holes)
+        if len(keeps) < 2:
+            break
+        for start, end in keeps:
+            if end - start >= MIN_SEG - 1e-3:
+                continue
+            before = next((hole for hole in holes if abs(hole[1] - start) < 0.04), None)
+            after = next((hole for hole in holes if abs(hole[0] - end) < 0.04), None)
+            if before is None and after is None:
+                continue
+            if before is None:
+                drop = after
+            elif after is None:
+                drop = before
+            else:
+                before_len = before[1] - before[0]
+                after_len = after[1] - after[0]
+                drop = before if before_len <= after_len else after
+            if drop is None:
+                continue
+            holes = _drop_hole(holes, drop)
+            extra += 1
+            changed = True
+            break
+    return holes, extra
+
+
+def _jump_times(keeps: list[tuple[float, float]]) -> list[float]:
+    times = [0.0]
+    cursor = 0.0
+    previous_end: float | None = None
+    for start, end in keeps:
+        if previous_end is not None and start - previous_end > 0.04:
+            times.append(cursor)
+        previous_end = end
+        cursor += end - start
+    return times
+
+
+def _events_crowded(times: list[float]) -> bool:
+    for index, moment in enumerate(times):
+        if index > 0 and moment - times[index - 1] < MIN_EVENT_GAP - 1e-3:
+            return True
+        packed = [item for item in times if moment - 10.0 < item <= moment + 1e-6]
+        if len(packed) > MAX_EVENTS_10S:
+            return True
+    return False
+
+
+def _limit_cut_density(duration: float, holes: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], int]:
+    extra = 0
+    while holes:
+        keeps, holes = _keeps_from_holes(duration, holes)
+        if not _events_crowded(_jump_times(keeps)):
+            break
+        shortest = min(holes, key=lambda item: (item[1] - item[0], item[0]))
+        holes = _drop_hole(holes, shortest)
+        extra += 1
+    return holes, extra
+
+
+def _apply_remove_cap(duration: float, holes: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], int]:
+    extra = 0
+    while duration > 0 and holes:
+        keeps, holes = _keeps_from_holes(duration, holes)
+        removed = duration - sum(end - start for start, end in keeps)
+        if removed <= duration * MAX_REMOVE_FRAC + 1e-3:
+            break
+        shortest = min(holes, key=lambda item: (item[1] - item[0], item[0]))
+        holes = _drop_hole(holes, shortest)
+        extra += 1
+    return holes, extra
+
+
+def _count_cuts(duration: float, keeps: list[tuple[float, float]]) -> int:
+    if not keeps:
+        return 1 if duration > 0.05 else 0
+    cuts = 0
+    if keeps[0][0] > 0.05:
+        cuts += 1
+    for (left_start, left_end), (right_start, _right_end) in zip(keeps, keeps[1:]):
+        del left_start
+        if right_start - left_end > 0.05:
+            cuts += 1
+    if duration - keeps[-1][1] > 0.05:
+        cuts += 1
+    return cuts
+
+
+def _pads(gap: float, post: float, pre: float) -> tuple[float, float] | None:
+    post = max(MIN_ROLL, post)
+    pre = max(MIN_ROLL, pre)
+    if post + pre + MIN_SKIP > gap + 1e-6:
+        post = max(MIN_ROLL, min(post, gap - pre - MIN_SKIP))
+        pre = max(MIN_ROLL, min(pre, gap - post - MIN_SKIP))
+    if post + pre + MIN_SKIP > gap + 1e-6:
+        return None
+    return post, pre
+
+
+def _quiet_ending(duration: float) -> tuple[tuple[float, float], ...]:
+    if duration <= MAX_OUTPUT_SECONDS:
+        return ((0.0, duration),)
+    cap = max(MAX_OUTPUT_SECONDS, duration * (1.0 - MAX_REMOVE_FRAC))
+    start = min(duration, max(0.0, _frame(duration - cap)))
+    if duration - start + 1e-3 < cap:
+        start = max(0.0, duration - cap)
+    return ((start, duration),)
+
+
+def plan_keeps(
+    words: list[Word],
+    duration: float,
+    pcm: np.ndarray | None = None,
+    sample_rate: int = 16000,
+) -> EditLog:
+    duration = max(0.0, float(duration))
+    if duration <= 0:
+        return EditLog(0.0, 0.0, 0.0, 0, 0, 0, 0, 0, (), None, None)
+    ordered = _ordered_words(words, duration)
+    punchline = _punchline_window(ordered)
+    protect = None
+    if punchline is not None:
+        protect = (
+            max(0.0, punchline[0] - PROTECT_BEFORE),
+            min(duration, punchline[1] + PROTECT_AFTER),
+        )
+    loud = phrase = payoff = min_skip = 0
+    holes: list[tuple[float, float]] = []
+    punch_start = None if punchline is None else punchline[0]
+    if not ordered:
+        if _gap_is_loud(pcm, 0.0, duration, sample_rate):
+            loud += 1
+            keeps = [(0.0, duration)]
+        else:
+            keeps = list(_quiet_ending(duration))
+        removed = max(0.0, duration - sum(end - start for start, end in keeps))
+        return EditLog(
+            duration,
+            duration - removed,
+            removed,
+            _count_cuts(duration, keeps),
+            loud,
+            0,
+            0,
+            0,
+            tuple(keeps),
+            None,
+            None,
+        )
+    if ordered[0].start > 0.04:
+        gap_end = ordered[0].start
+        if _is_payoff(0.0, gap_end, protect, punch_start):
+            payoff += 1
+        elif _gap_is_loud(pcm, 0.0, gap_end, sample_rate):
+            loud += 1
+            first = _first_loud(pcm, 0.0, gap_end, sample_rate)
+            if first is not None and first >= MIN_SKIP:
+                edge = _refine_edge(pcm, first, 0.0, first, sample_rate)
+                if edge >= 0.02:
+                    holes.append((0.0, edge))
+            elif first is not None and first > 0.05:
+                min_skip += 1
+        else:
+            cut_to = max(0.0, gap_end - max(PRE_ROLL, MIN_ROLL))
+            if cut_to < MIN_SKIP:
+                min_skip += 1
+            else:
+                edge = _refine_edge(pcm, cut_to, 0.0, max(0.0, gap_end - MIN_ROLL), sample_rate)
+                if edge >= MIN_SKIP - 1e-3:
+                    holes.append((0.0, edge))
+                elif edge > 0.05:
+                    min_skip += 1
+    for index, word in enumerate(ordered[:-1]):
+        nxt = ordered[index + 1]
+        gap_start = word.end
+        gap_end = nxt.start
+        gap = gap_end - gap_start
+        if gap <= PAUSE_THRESHOLD:
+            continue
+        if _is_payoff(gap_start, gap_end, protect, punch_start):
+            payoff += 1
+            continue
+        if _gap_is_loud(pcm, gap_start, gap_end, sample_rate):
+            loud += 1
+            continue
+        post = POST_ROLL
+        if not sentence_end(word.word):
+            if gap <= PHRASE_GAP or gap <= PHRASE_EXT_MAX:
+                phrase += 1
+                continue
+            post = PHRASE_EXT_MAX
+        pads = _pads(gap, post, PRE_ROLL)
+        if pads is None:
+            min_skip += 1
+            continue
+        post, pre = pads
+        out_point = gap_start + post
+        in_point = gap_end - pre
+        out_point = _refine_edge(pcm, out_point, gap_start, in_point, sample_rate)
+        in_point = _refine_edge(pcm, in_point, out_point, gap_end, sample_rate)
+        if in_point - out_point < MIN_SKIP - 1e-6:
+            min_skip += 1
+            continue
+        holes.append((out_point, in_point))
+    if ordered[-1].end < duration - 0.04:
+        tail = ordered[-1].end
+        keep_until = min(duration, tail + POST_ROLL)
+        if protect is not None:
+            keep_until = max(keep_until, min(duration, protect[1]))
+        if keep_until < duration - 0.04 and _gap_is_loud(pcm, keep_until, duration, sample_rate):
+            loud += 1
+            last = _last_loud(pcm, keep_until, duration, sample_rate)
+            keep_until = duration if last is None else min(duration, last + POST_ROLL)
+        removed_tail = duration - keep_until
+        if removed_tail < 0.04:
+            pass
+        elif removed_tail < MIN_SKIP:
+            min_skip += 1
+        else:
+            edge = _refine_edge(pcm, keep_until, tail, duration, sample_rate)
+            if duration - edge >= MIN_SKIP - 1e-3:
+                holes.append((edge, duration))
+            elif duration - edge > 0.05:
+                min_skip += 1
+    holes, short_skips = _merge_short(duration, holes)
+    min_skip += short_skips
+    holes, dense_skips = _limit_cut_density(duration, holes)
+    min_skip += dense_skips
+    holes, cap_skips = _apply_remove_cap(duration, holes)
+    min_skip += cap_skips
+    keeps, holes = _keeps_from_holes(duration, holes)
+    if not keeps:
+        keeps = [(0.0, duration)]
+    removed = max(0.0, duration - sum(end - start for start, end in keeps))
+    return EditLog(
+        duration,
+        duration - removed,
+        removed,
+        _count_cuts(duration, keeps),
+        loud,
+        phrase,
+        payoff,
+        min_skip,
+        tuple((float(start), float(end)) for start, end in keeps),
+        punchline,
+        protect,
+    )
+
+
+def expand_hook(
+    hook: tuple[float, float],
+    words: list[Word],
+    duration: float,
+) -> tuple[float, float]:
+    start = min(max(0.0, duration), max(0.0, float(hook[0])))
+    end = min(max(0.0, duration), max(start, float(hook[1])))
+    ordered = _ordered_words(words, duration)
+    if not ordered:
+        return (_frame(start), _frame(end if end > start else min(duration, start + HOOK_SECONDS)))
+    original_end = end
+    for word in ordered:
+        if word.end > start + 1e-4 and word.start < end - 1e-4:
+            start = min(start, word.start)
+            end = max(end, word.end)
+    limit = min(duration, original_end + PHRASE_EXT_MAX)
+    for _ in range(16):
+        inside = [word for word in ordered if word.start >= start - 1e-3 and word.end <= end + 1e-3]
+        if not inside:
+            break
+        last = max(inside, key=lambda word: word.end)
+        if sentence_end(last.word):
+            break
+        nxt = next((word for word in ordered if word.start >= last.end - 1e-4), None)
+        if nxt is None or nxt.start > limit + 1e-3 or nxt.end <= end + 1e-3:
+            break
+        end = nxt.end
+    snapped_start = _frame(max(0.0, start))
+    snapped_end = _frame(min(duration, max(end, start)))
+    for word in ordered:
+        if word.start < snapped_end < word.end:
+            snapped_end = min(duration, _frame(word.end + 0.5 / FPS))
+        if word.start < snapped_start < word.end:
+            snapped_start = max(0.0, _frame(word.start - 0.5 / FPS))
+    snapped_end = min(duration, max(snapped_start, snapped_end))
+    return (snapped_start, snapped_end)
+
+
+def _union_ranges(
+    keeps: list[tuple[float, float]],
+    extra: tuple[float, float],
+) -> list[tuple[float, float]]:
+    rows = [(float(start), float(end)) for start, end in keeps if end - start > 0.02]
+    if extra[1] - extra[0] > 0.02:
+        rows.append((float(extra[0]), float(extra[1])))
+    if not rows:
+        return []
+    rows.sort()
+    merged = [list(rows[0])]
+    for start, end in rows[1:]:
+        if start <= merged[-1][1] + 0.03:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _level_jump_db(
+    pcm: np.ndarray | None,
+    left_end: float,
+    right_start: float,
+    sample_rate: int,
+) -> float:
+    if pcm is None:
+        return 0.0
+    before = _dbfs(_rms(pcm, left_end - 0.05, left_end, sample_rate))
+    after = _dbfs(_rms(pcm, right_start, right_start + 0.05, sample_rate))
+    return abs(after - before)
+
+
+def log_edit(report: EditLog) -> None:
+    percent = (100.0 * report.removed / report.source) if report.source else 0.0
+    logger.info(
+        "edit source=%.3fs kept=%.3fs removed=%.3fs (%.1f%%) cuts=%d loud=%d phrase=%d payoff=%d min-skip=%d",
+        report.source,
+        report.kept,
+        report.removed,
+        percent,
+        report.cuts,
+        report.loud,
+        report.phrase,
+        report.payoff,
+        report.min_skip,
+    )
 
 
 _DANGLING = {
@@ -474,19 +1022,24 @@ def _story_slices(keeps: list[tuple[float, float]]) -> list[Segment]:
     for start, end in keeps:
         cursor = start
         while cursor < end - 0.04:
+            if end - cursor < MIN_SEG and slices and abs(slices[-1].end - cursor) <= 0.04:
+                slices[-1] = replace(slices[-1], end=end)
+                break
             gap = PUNCH_GAPS[len(slices) % len(PUNCH_GAPS)]
             zoom = PUNCH_ZOOMS[len(slices) % len(PUNCH_ZOOMS)]
             take = min(gap, end - cursor)
-            if end - (cursor + take) < 0.35:
+            if 0 < end - (cursor + take) < MIN_SEG:
                 take = end - cursor
             slices.append(Segment("story", cursor, cursor + take, zoom, False, True))
             cursor += take
     return slices
 
 
-def _apply_face(segments: list[Segment]) -> list[Segment]:
+def _apply_face(segments: list[Segment], face_at: float | None = None) -> list[Segment]:
     full = sum(segment.duration for segment in segments)
-    face_at = max(0.0, full - END_CARD_SECONDS)
+    if face_at is None:
+        face_at = max(0.0, full - END_CARD_SECONDS)
+    face_at = min(full, max(0.0, face_at))
     output: list[Segment] = []
     cursor = 0.0
     for segment in segments:
@@ -508,31 +1061,170 @@ def _apply_face(segments: list[Segment]) -> list[Segment]:
     return output
 
 
-def build_segments(hook: tuple[float, float], keeps: list[tuple[float, float]]) -> list[Segment]:
+def _event_ok(events: list[float], moment: float) -> bool:
+    if events and moment - events[-1] < MIN_EVENT_GAP - 1e-3:
+        return False
+    packed = [item for item in events if moment - item < 10.0 - 1e-3]
+    return len(packed) < MAX_EVENTS_10S
+
+
+def _limit_events(segments: list[Segment]) -> list[Segment]:
+    output: list[Segment] = []
+    events: list[float] = []
+    out_at = 0.0
+    for segment in segments:
+        if segment.kind != "story":
+            output.append(segment)
+            out_at += segment.duration
+            continue
+        prev = output[-1] if output else None
+        story_prev = prev is not None and prev.kind == "story"
+        continuous = story_prev and prev is not None and abs(prev.end - segment.start) <= 0.04
+        jump = story_prev and not continuous
+        zoom_change = story_prev and prev is not None and (
+            abs(prev.zoom - segment.zoom) > 0.001 or prev.face != segment.face
+        )
+        if not story_prev:
+            events.append(out_at)
+            output.append(segment)
+        elif jump:
+            events.append(out_at)
+            output.append(segment)
+        elif not zoom_change and prev is not None:
+            output[-1] = replace(prev, end=segment.end)
+        elif _event_ok(events, out_at):
+            events.append(out_at)
+            output.append(segment)
+        elif prev is not None and (segment.face or segment.zoom < 1.02):
+            output[-1] = replace(prev, end=segment.end, zoom=segment.zoom, face=segment.face)
+        elif prev is not None:
+            output[-1] = replace(prev, end=segment.end)
+        else:
+            output.append(segment)
+        out_at += segment.duration
+    return output
+
+
+def _hold_protect(segments: list[Segment], protect: tuple[float, float] | None) -> list[Segment]:
+    if protect is None:
+        return segments
+    output: list[Segment] = []
+    for segment in segments:
+        if segment.kind != "story" or segment.face or not _overlaps(segment.start, segment.end, protect):
+            output.append(segment)
+            continue
+        if segment.start < protect[0] - 0.02 and segment.end > protect[0] + 0.02:
+            output.append(replace(segment, end=protect[0]))
+            output.append(replace(segment, start=protect[0], zoom=1.0, face=False))
+        else:
+            output.append(replace(segment, zoom=1.0, face=False))
+    return output
+
+
+def _output_of_source(segments: list[Segment], source_t: float, kind: str) -> float | None:
+    cursor = 0.0
+    found: float | None = None
+    for segment in segments:
+        if segment.kind == kind and segment.start - 1e-3 <= source_t <= segment.end + 1e-3:
+            found = cursor + max(0.0, min(segment.duration, source_t - segment.start))
+        cursor += segment.duration
+    return found
+
+
+def _assign_fades(
+    segments: list[Segment],
+    pcm: np.ndarray | None,
+    sample_rate: int,
+) -> list[Segment]:
+    output: list[Segment] = []
+    prev: Segment | None = None
+    for segment in segments:
+        if segment.kind == "hook" or prev is None or prev.kind in {"hook", "flash"} or segment.kind == "flash":
+            fade = XFADE
+        elif abs(segment.start - prev.end) <= 1.5 / FPS:
+            fade = AUDIO_FADE
+        else:
+            jump = _level_jump_db(pcm, prev.end, segment.start, sample_rate)
+            fade = XFADE_STEP if jump >= STEP_DB else XFADE
+        output.append(replace(segment, fade=fade))
+        prev = segment
+    return output
+
+
+def build_segments(
+    hook: tuple[float, float],
+    keeps: list[tuple[float, float]],
+    *,
+    punchline: tuple[float, float] | None = None,
+    protect: tuple[float, float] | None = None,
+    pcm: np.ndarray | None = None,
+    sample_rate: int = 16000,
+) -> list[Segment]:
     start, end = hook
     if end - start < 0.04:
         end = start + min(HOOK_SECONDS, 0.4)
     segments = [Segment("hook", start, end, 1.12, False, False)]
     segments.append(Segment("flash", 0.0, FLASH_SECONDS, 1.0, False, False))
     segments.extend(_story_slices(keeps))
-    return _apply_face(segments)
+    segments = _limit_events(segments)
+    face_at = None
+    if punchline is not None:
+        moment = _output_of_source(segments, punchline[0], "story")
+        if moment is not None:
+            face_at = max(0.0, moment - 2.0 / FPS)
+    segments = _apply_face(segments, face_at=face_at)
+    segments = _hold_protect(segments, protect)
+    segments = _limit_events(segments)
+    return _assign_fades(segments, pcm, sample_rate)
 
 
 def plan_edit(
     words: list[Word],
     duration: float,
     energy: list[tuple[float, float]] | None = None,
+    pcm: np.ndarray | None = None,
+    sample_rate: int = 16000,
 ) -> EditPlan:
     duration = max(0.0, float(duration))
-    hook = pick_hook(words, duration, energy=energy)
-    keeps = fit_length(cut_pauses(words, duration), hook_len=hook[1] - hook[0])
+    report = plan_keeps(words, duration, pcm=pcm, sample_rate=sample_rate)
+    hook = expand_hook(pick_hook(words, duration, energy=energy), words, duration)
+    hook_len = max(0.0, hook[1] - hook[0])
+    floor = duration * (1.0 - MAX_REMOVE_FRAC) if duration > 0 else 0.0
+    keeps = fit_length(list(report.keeps), hook_len=hook_len, floor=floor)
     if not keeps and duration > 0:
         keeps = [(max(0.0, duration - min(duration, 3.0)), duration)]
+    coverage = _union_ranges(keeps, hook)
+    removed = max(0.0, duration - sum(end - start for start, end in coverage))
+    logged = EditLog(
+        duration,
+        duration - removed,
+        removed,
+        _count_cuts(duration, keeps),
+        report.loud,
+        report.phrase,
+        report.payoff,
+        report.min_skip,
+        tuple(keeps),
+        report.punchline,
+        report.protect,
+    )
+    log_edit(logged)
     return EditPlan(
         hook=hook,
         title=hook_title(words),
         keeps=tuple(keeps),
-        segments=tuple(build_segments(hook, keeps)),
+        segments=tuple(
+            build_segments(
+                hook,
+                keeps,
+                punchline=report.punchline,
+                protect=report.protect,
+                pcm=pcm,
+                sample_rate=sample_rate,
+            )
+        ),
+        punchline=report.punchline,
+        protect=report.protect,
     )
 
 
@@ -546,7 +1238,13 @@ def with_hook(plan: EditPlan, start: float, duration: float) -> EditPlan:
         window = min(HOOK_SECONDS, max(duration, 0.2))
         start = max(0.0, duration - window)
     hook = (start, start + window)
-    return replace(plan, hook=hook, segments=tuple(build_segments(hook, list(plan.keeps))))
+    return replace(
+        plan,
+        hook=hook,
+        segments=tuple(
+            build_segments(hook, list(plan.keeps), punchline=plan.punchline, protect=plan.protect)
+        ),
+    )
 
 
 def shift_segments(segments: list[Segment] | tuple[Segment, ...], offset: float) -> list[Segment]:
