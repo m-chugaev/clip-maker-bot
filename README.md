@@ -1,68 +1,90 @@
 # clip-maker-bot
 
-Личный Telegram-бот. Из ссылки на Twitch VOD и диапазона времени делает вертикальный ролик 1080×1920, 60 fps, с субтитрами.
+A personal Telegram bot that turns a Twitch VOD link and a time range into a vertical 1080×1920, 60 fps clip with word-by-word subtitles.
 
-Бот молчит, пока нет результата или ошибки. Доступ только у `ALLOWED_USER_IDS`.
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple&logoColor=white)
+![Telegram](https://img.shields.io/badge/Telegram-bot-26A5E4?logo=telegram&logoColor=white)
 
-## Что нужно на Mac mini
+## Features
 
-- macOS, Apple Silicon или Intel
-- [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python ставит сам, Homebrew не нужен)
-- интернет
+- **Clips from a VOD link**: send a `twitch.tv/videos/<id>` link with one or more time ranges, for example `1:23:10-1:24:00` or `12:01-12:40`.
+- **Moment suggestions**: send a link without a range and the bot proposes up to 10 moments per page, ranked from viewer clips and chat activity spikes (laughter, caps, `!!!`). You pick the ones to render; nothing is cut until you confirm.
+- **Partial downloads**: only the requested window is downloaded (HLS segments covering the range, with `yt-dlp --download-sections` as a fallback), not the whole VOD.
+- **Vertical layout**: the streamer's webcam on top (1080×720) and the gameplay below (1080×1200). For a new channel the bot detects the webcam overlay, shows the proposed crop, and waits for your approval. Clips can also be rendered without a webcam.
+- **Subtitles**: transcribed with faster-whisper using word timestamps. Captions use the Anton font with a black outline, highlight the current word in yellow, and mask profanity in the text with `***`.
+- **Smart cuts**: long pauses are shortened, while loud reactions are kept.
+- **Optional extras**: a subscribe overlay at the end of the clip, a hook review before rendering, and QA frames after rendering.
+- **YouTube upload**: an optional button under a finished clip uploads it through the YouTube Data API.
+- **Access control**: only Telegram user IDs listed in `ALLOWED_USER_IDS` can use the bot.
+- **Background service**: install and update scripts run the bot as a macOS LaunchAgent.
 
-ffmpeg и шрифт Anton скрипт скачивает сам: статический ffmpeg в `assets/bin/`, Anton (OFL) в `assets/fonts/`.
+The bot's chat interface is in Russian.
 
-## Установка
+## Requirements
+
+- macOS (Apple Silicon or Intel)
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs Python 3.12 itself (Homebrew is not needed)
+- Internet access
+
+The install script downloads a static ffmpeg build into `assets/bin/`, the YuNet face-detection model into `assets/models/`, and the Anton font if it is missing. If the face model cannot be downloaded, face detection falls back to OpenCV's Haar cascade.
+
+## Installation
 
 ```bash
-git clone <этот репозиторий> clip-maker-bot
+git clone https://github.com/m-chugaev/clip-maker-bot.git
 cd clip-maker-bot
 cp .env.example .env
 ```
 
-В `.env` обязательны только токен и id:
+Set the two required values in `.env`:
 
-```bash
+```dotenv
 BOT_TOKEN=123456:abc
 ALLOWED_USER_IDS=111111111
 ```
 
-`ALLOWED_USER_IDS` принимает одно число, список через запятую или JSON: `111`, `111,222`, `[111,222]`.
+`ALLOWED_USER_IDS` accepts one ID, a comma-separated list, or a JSON array.
 
-Дальше:
+Then install and start the service:
 
 ```bash
 bash scripts/macos/install.sh
 ```
 
-Скрипт создаёт `.venv` командой `uv venv --python 3.12 --managed-python --allow-existing` и при повторном запуске оставляет уже существующее окружение. Дальше ставит зависимости, шрифт, модель лица YuNet и ffmpeg, затем поднимает LaunchAgent `com.mikhailchugaev.clip-maker-bot`. Если модель не скачалась, поиск лица остаётся на Haar из OpenCV. Логи: `~/Library/Logs/ClipMakerBot/`. В логе строка `polling started` значит, что бот слушает Telegram.
+The script creates `.venv`, installs the package, downloads the assets, and starts the LaunchAgent `com.mikhailchugaev.clip-maker-bot`. Logs are written to `~/Library/Logs/ClipMakerBot/`; a `polling started` line means the bot is listening.
 
-Ручной запуск из корня репозитория:
+Run it manually from the repository root:
 
 ```bash
 .venv/bin/python -m clipmaker
 ```
 
-Обновление:
+Update to the latest `main`:
 
 ```bash
 bash scripts/macos/update.sh
 ```
 
-`bootout` дожидается выгрузки агента, `bootstrap` повторяется, если система ещё не отпустила сервис.
+## Usage
 
-## Сообщения боту
-
-Один или несколько фрагментов в том же сообщении или следующим:
+Send a link with one or more ranges, in the same message or the next one:
 
 ```text
 https://www.twitch.tv/videos/123456789 1:23:10-1:24:00
 12:01-12:40 0:10:02-0:10:40
 ```
 
-Подходят `m:ss` и `h:mm:ss`, тире `-`, `–`, `—`.
+- Times can be `m:ss` or `h:mm:ss`; `-`, `–`, and `—` all work as range separators.
+- A range up to `MAX_CLIP_SECONDS` (180 s by default) is cut directly. A longer range is treated as a search window for moment suggestions.
+- Ranges written as bare hours, such as `8-13` or `8ч-13ч`, limit the moment search to that part of the VOD.
+- When the moment list is open, `3 -10 +20` moves the start and end of moment 3.
+- `/start` shows a short help message.
 
-Кроп вебки, если для канала его ещё нет. Бот берёт несколько кадров короткого куска, ищет лицо и рамку оверлея и присылает кадр с прямоугольником. Сам не режет: «Подходит» сохраняет кроп и запускает монтаж, «Без вебки» — игра на весь кадр. Свой прямоугольник можно прислать текстом:
+### Webcam crop
+
+When a channel has no saved crop, the bot samples frames, detects the face and overlay, and sends a preview with the proposed rectangle. **Подходит** saves the crop and starts rendering; **Без вебки** renders the gameplay full frame. You can also send a rectangle as text:
 
 ```text
 0 314 397 223
@@ -70,115 +92,67 @@ https://www.twitch.tv/videos/123456789 1:23:10-1:24:00
 0;266;400;222
 ```
 
-То же самое командой, сразу в пресет:
+### Commands
 
-```text
-/crop realkatieb 0 314 397 223
-/crop realkatieb x=0..397,y=314..537
-```
+| Command | Description |
+| --- | --- |
+| `/crop <channel> <x> <y> <w> <h>` | Save a webcam crop for a channel. Also accepts `/crop <channel> x=0..397,y=314..537`. |
+| `/nocam` | Render this clip without the webcam. `/nocam save` remembers it for the channel. |
+| `/presets` | List saved channel presets. |
+| `/overlay on\|off` | Turn the end subscribe overlay on or off. `+оверлей` / `-оверлей` in a message overrides the setting for that clip. |
+| `/hookcheck on\|off` | Enable or disable the hook review card before rendering (off by default). |
+| `/qaframes on\|off` | Send the three QA frames after each clip (off by default). |
+| `/youtube` | Check the YouTube connection. |
+| `/cancel` | Cancel the current pending question. A render that already started continues. |
 
-На 1080p раньше использовались прямоугольники `0,314 397×223` и `0,293 445×251`. Их нужно записать на свой логин канала, бот сам канал не угадывает.
+While a clip is being prepared, the bot keeps one status message and edits it (queue, download, transcription, rendering progress). The message disappears when the clip is sent; on error it is replaced with the reason.
 
-`/nocam` — этот ролик без вебки, игра на весь кадр 1080×1920. `/nocam save` запоминает это для канала.
+## Configuration
 
-`/presets` — список. `/cancel` — сбросить незакрытый вопрос. Уже поставленный в очередь рендер доедет.
+Settings are read from `.env` in the repository root.
 
-Пока ролик готовится, бот держит одно сообщение и правит его: очередь, скачивание, речь, монтаж с процентом, отправка. После готового файла сообщение исчезает. Ошибка заменяет его на ❌ и короткую причину.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BOT_TOKEN` | — | Telegram bot token. Required. |
+| `ALLOWED_USER_IDS` | — | Telegram user IDs allowed to use the bot. Required. |
+| `WHISPER_MODEL` | `small` | faster-whisper model. |
+| `WHISPER_LANGUAGE` | `en` | Transcription language. |
+| `WHISPER_DEVICE` | `cpu` | Device for faster-whisper. |
+| `WHISPER_COMPUTE_TYPE` | `int8` | Compute type for faster-whisper. |
+| `OPENAI_BASE_URL` | `https://polza.ai/api/v1` | OpenAI-compatible chat API used to rank suggested moments and write hook titles. |
+| `OPENAI_API_KEY` | empty | API key for that endpoint. Without it, the title falls back to a transcript phrase. |
+| `OPENAI_MODEL` | `openai/gpt-4o-mini` | Model name for that endpoint. |
+| `LOCAL_BOT_API_URL` | empty | URL of a local Telegram Bot API server, which raises the upload size limit. |
+| `TELEGRAM_MAX_BYTES` | ~48 MB (~1.9 GB with a local Bot API server) | Maximum clip size sent to Telegram; larger files are re-encoded. |
+| `FFMPEG_PATH` | empty | Custom ffmpeg binary. |
+| `DATA_DIR` | `data/` | Directory for presets, cache, jobs, and output. |
+| `TEMP_DIR` | `DATA_DIR/tmp` | Directory for temporary files. |
+| `SUBSCRIBE_OVERLAY` | `0` | Add the end subscribe overlay by default. |
+| `OVERLAY_MARGIN` | `260` | Overlay offset from the bottom, in pixels. |
+| `MAX_CLIP_SECONDS` | `180` | Longest range cut as a single clip. |
+| `SECTION_PAD_SECONDS` | `2` | Extra seconds downloaded before and after the requested range. |
+| `VIDEO_CRF` | `18` | libx264 quality (lower is better). |
+| `VIDEO_PRESET` | `slow` | libx264 preset. |
+| `MAX_CANDIDATES` | `6` | Number of moment candidates. |
+| `ANALYZE_MAX_SECONDS` | `36000` | Maximum VOD length analyzed for moments. |
+| `YOUTUBE_CLIENT_SECRETS` | `DATA_DIR/youtube_client_secret.json` | OAuth client secrets for YouTube uploads. |
+| `YOUTUBE_PRIVACY` | `private` | Privacy of uploaded videos: `private`, `unlisted`, or `public`. |
 
-Оверлей подписки в конце ролика:
+Optional settings also read from the environment or `.env`: `FONT_PATH`, `OVERLAY_PATH`, `SECTION_TAIL_SECONDS`, `CLIPMAKER_ROOT`, `ENV_FILE`, and `LOG_LEVEL`.
 
-```text
-+оверлей
--оверлей
-/overlay on
-/overlay off
-```
+## YouTube upload
 
-Флаг в тексте сильнее настройки. Без флага берётся `/overlay`, иначе `SUBSCRIBE_OVERLAY` (по умолчанию выключен).
+The **📤 На YouTube** button appears under a finished clip only when the OAuth client secrets file exists.
 
-Проверка хука перед рендером выключена. `/hookcheck on` возвращает карточку «Снять / Название / Хук», `/hookcheck off` снова снимает сразу после «Сделать выбранные».
+1. In Google Cloud Console, create a project and enable **YouTube Data API v3**.
+2. Configure the OAuth consent screen and add yourself as a test user.
+3. Create an OAuth client ID of type **Desktop app** and save the JSON as `data/youtube_client_secret.json`.
+4. Run `uv run python scripts/youtube_auth.py`. It opens a browser and saves the token to `data/youtube_token.json`.
+5. Send `/youtube` to the bot to confirm the connection.
 
-Три проверочных кадра остаются в логе. `/qaframes on` присылает их одним альбомом после ролика, `/qaframes off` снова молчит.
+Both JSON files are ignored by git. While the Google app is in testing and has not passed verification, uploads stay private.
 
-Без диапазона бот не режет сам. Он присылает до 10 моментов: время, длина, причина и ссылка с `?t=`. Кнопки 1–10 переключают выбор, «Сделать выбранные» запускает ролик, «Ещё 10» показывает следующую страницу. Пока список открыт, `3 -10 +20` сдвигает начало и конец третьего момента. Диапазон до 180 с режется сразу. Длиннее — это окно поиска, не клип. Ролик по подсказке не начинается, пока ничего не выбрано.
-
-## Как режется видео
-
-Скачивается только запрошенный кусок, плюс небольшой запас спереди и сзади. Весь VOD не качается. Плейлист берётся через `yt-dlp -g`, из него качаются только HLS-сегменты окна, затем ffmpeg режет их по смещению от первого сегмента. Если этот путь не сработал, остаётся `yt-dlp --download-sections`.
-
-У Twitch нарезка часто начинается с предыдущего ключевого кадра, а лишнее прячется в edit list mp4. Декодирование через ffmpeg видит уже запрошенное окно. Если файл всё же длиннее запроса больше чем на 0,35 с, лишнее считается опережением и отрезается. Звук для faster-whisper снимается с этого же окна (`-ss` после `-i`), не со всего VOD, иначе субтитры разъезжаются.
-
-Кадр:
-
-- 1080×1920, 60 fps, `libx264` CRF 18, preset `slow`, AAC 160k
-- вебка сверху 1080×720: прямоугольник кропа, растянутый в этот слот
-- игра снизу 1080×1200: исходник масштабируется по высоте 1200 и кропается по центру
-- без вебки исходник закрывает весь 1080×1920
-- размытых полос и 16:9 на выходе нет
-
-Субтитры: faster-whisper, `word_timestamps`, `vad_filter`, язык `WHISPER_LANGUAGE` (по умолчанию `en`). Anton, чёрная обводка, текущее слово жёлтое, фразы по 1–4 слова, строка у стыка вебки и игры. Мат в тексте заменяется на `***`, звук не трогается.
-
-Оверлей `assets/subscribe_default.mp4`: chromakey, despill, обрезка по содержимому, низ кадра, отступ 260 px. Конец анимации совпадает с концом ролика.
-
-Файл больше лимита Bot API (около 48 МБ) пережимается. Свой сервер Bot API:
-
-```bash
-LOCAL_BOT_API_URL=http://127.0.0.1:8081
-```
-
-Тогда лимит около 1,9 ГБ, пока в `.env` явно не задан `TELEGRAM_MAX_BYTES`.
-
-Очередь одна. Временные файлы удаляются после ролика и при старте, если им больше суток.
-
-## Моменты без автонарезки
-
-Если диапазона нет, бот держит то же статусное сообщение и собирает дешёвые сигналы по всему VOD, какой бы длинный он ни был. Аудио и распознавание речи на этом шаге не качаются.
-
-Чат читается кусками примерно по часу и сразу оценивается вместе с клипами этого часа. В памяти остаются только кандидаты куска, сырой чат не копится. В конце кандидаты склеиваются в общий список. Статус: `💬 чат: 4:12:00 / 10:35:00`. Несколько кусков: `💬 чат: 2/11 · 4:12:00 / 10:35:00`. Готовый кусок пишется в `data/cache/<vod_id>/seg-<start>-<end>.json`.
-
-Голое число в окне — это часы. `8-13` и `8ч-13ч` значат 8:00:00–13:00:00. `8:30-13` значит 8:30:00–13:00:00, потому что рядом голое число. Если обе стороны с двоеточием (`12:01-12:40`, `1:23:10-1:24:00`), это минуты или часы:минуты:секунды. Конец за границей VOD подрезается.
-
-- клипы зрителей этого VOD через Twitch GQL: `videoOffsetSeconds` попадает в запись, вес — число просмотров, пересечения склеиваются. Причина в списке: `📎 N клипов зрителей`
-- чат через `VideoCommentsByOffsetOrCursor`, страницы по `contentOffsetSeconds` внутри текущего часа (курсор не используется: на нём `IntegrityCheckFailed`)
-- сообщения за 10 с сравниваются со скользящей базой этого часа. Смех и капс (KEKW, LUL, OMEGALUL, LMAO, «ахах», `!!!`, капс) поднимают вес. Окно 30–60 с начинается на ~8 с раньше пика: чат отстаёт. Причина: `🔥 чат ×k`
-- пересекающиеся сигналы склеиваются. В сообщение попадают первые 10, дальше «Ещё 10»
-- диапазон длиннее `MAX_CLIP_SECONDS` (по умолчанию 180 с) не режется целиком, а ограничивает поиск этим окном
-
-Громкость звука можно добавить тем же слиянием окон позже, отдельным сигналом.
-
-## .env
-
-Смотри `.env.example`.
-
-```bash
-BOT_TOKEN=
-ALLOWED_USER_IDS=
-WHISPER_MODEL=small
-WHISPER_LANGUAGE=en
-WHISPER_DEVICE=cpu
-WHISPER_COMPUTE_TYPE=int8
-OPENAI_BASE_URL=https://polza.ai/api/v1
-OPENAI_API_KEY=
-OPENAI_MODEL=openai/gpt-4o-mini
-LOCAL_BOT_API_URL=
-FFMPEG_PATH=
-DATA_DIR=
-SUBSCRIBE_OVERLAY=0
-OVERLAY_MARGIN=260
-MAX_CLIP_SECONDS=180
-SECTION_PAD_SECONDS=2
-VIDEO_CRF=18
-VIDEO_PRESET=slow
-MAX_CANDIDATES=6
-YOUTUBE_CLIENT_SECRETS=
-YOUTUBE_PRIVACY=private
-```
-
-Секреты только в `.env`. В git его нет.
-
-`OPENAI_BASE_URL`, `OPENAI_API_KEY` и `OPENAI_MODEL` также пишут название хука. По умолчанию модель `openai/gpt-4o-mini`. Без ключа название — целая фраза из транскрипта, не оборванная строка.
-
-## Проверки
+## Development
 
 ```bash
 uv venv --python 3.12 --managed-python
@@ -186,36 +160,35 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/python -m pytest
 ```
 
-Сквозной рендер локального ролика и короткого куска публичного VOD:
+End-to-end render of a local video and a short section of a public VOD:
 
 ```bash
 .venv/bin/python scripts/e2e_render.py
 ```
 
-## YouTube
+```
+src/clipmaker/   Bot, download, moment detection, editing, subtitles, rendering, YouTube upload
+scripts/         macOS install/update scripts, YouTube auth, end-to-end render
+assets/          Fonts, overlay video, and placeholders for downloaded binaries and models
+reference/       Reference template files and preview frames
+tests/           Test suite
+```
 
-Кнопка «📤 На YouTube» появляется под готовым роликом, только если лежит файл клиента OAuth. Пока его нет, кнопки нет. Загрузка идёт в ту же очередь, что и рендер. Статус остаётся в чате и в конце становится «Готово ✅» или текстом ошибки. В чат приходят ссылка на Shorts и ссылка на правку в YouTube Studio.
+## Limitations
 
-У каждого статуса есть «🔄 Перезапустить». Она запускает ту же задачу с теми же параметрами. Задачи лежат в `data/jobs.json` около 7 дней, поэтому кнопка работает и после перезапуска бота. Пока эта задача уже идёт, повторное нажатие ничего не стартует.
+- One render runs at a time; further requests wait in the queue.
+- `/cancel` does not stop an ffmpeg process that has already started.
+- Crops are stored in the pixels of the frame they were taken from and scaled for other resolutions.
+- Moment analysis downloads chat messages and the clip list, not video or audio. Results are cached in `data/cache/<vod_id>/`.
 
-Ролик лежит в `data/clips/` до успешной загрузки. Если файла уже нет, бот так и напишет. `YOUTUBE_PRIVACY` по умолчанию `private`. `public` имеет смысл только после проверки приложения Google.
+## Security
 
-Один раз на Mac mini:
+Keep secrets in `.env` and `data/` only; both are ignored by git. Do not commit bot tokens, API keys, or OAuth files.
 
-1. [Google Cloud Console](https://console.cloud.google.com/): проект, включить **YouTube Data API v3**.
-2. OAuth consent screen: External, себя в Test users.
-3. Credentials → OAuth client ID → **Desktop app**. Скачать JSON в `data/youtube_client_secret.json`.
-4. `uv run python scripts/youtube_auth.py` — откроется браузер, scope `youtube.upload`. Токен пишется в `data/youtube_token.json` (права `600`).
-5. В боте `/youtube` должен ответить «YouTube подключён».
+## Contributing
 
-Оба JSON в `data/` и в git не попадают. Пока приложение в тесте и не прошло аудит Google, ролики остаются приватными.
+Issues and pull requests are welcome. Run `.venv/bin/python -m pytest` before submitting a change.
 
-## Ограничения
+## License
 
-- Один ролик за раз. Пока идёт рендер, следующие стоят в очереди.
-- `/cancel` не убивает ffmpeg, который уже стартовал.
-- Кроп хранится в пикселях кадра, с которого его снимали. Другое разрешение масштабируется от `ref_width` / `ref_height`.
-- Если yt-dlp отдаст сегмент сильно короче запроса, бот остановится с ошибкой, а не сдвинет субтитры наугад.
-- Разбор моментов качает чат и список клипов по часам, не видео и не звук. В памяти только кандидаты куска. Повтор читает `data/cache/<vod_id>/seg-*.json`.
-- Ролик по моментам стартует только после «Сделать выбранные» или своего диапазона. Дальше тот же кроп, субтитры и статус.
-- AmneziaVPN отдельно не настраивается: Twitch идёт через VPN, polza.ai — мимо, как у тебя уже настроено.
+[MIT](LICENSE) © 2026 Mikhail Chugaev
